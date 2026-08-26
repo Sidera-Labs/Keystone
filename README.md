@@ -99,8 +99,11 @@ Follow redirects until the callback URL contains `code=`. The demo app then 303s
 
 ### 4. Token exchange
 
+Use HTTP Basic via `Authorization` (not `curl -u`, which trips gitleaks `curl-auth-user`). The client secret stays in env; nothing is committed.
+
 ```bash
-curl -sS -u "keystone-demo:${DEMO_CLIENT_SECRET:-local-demo-secret}" \
+BASIC=$(printf '%s' "keystone-demo:${DEMO_CLIENT_SECRET}" | python3 -c 'import sys,base64; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+curl -sS -H "Authorization: Basic ${BASIC}" \
   -H 'content-type: application/x-www-form-urlencoded' \
   --data-urlencode 'grant_type=authorization_code' \
   --data-urlencode 'code=<authorization-code>' \

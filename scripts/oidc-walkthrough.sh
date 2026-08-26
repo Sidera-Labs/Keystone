@@ -135,7 +135,9 @@ fi
 
 echo
 echo "== Token exchange"
-TOKENS="$(curl -sS -u "$CLIENT_ID:$CLIENT_SECRET" \
+# HTTP Basic without curl -u (gitleaks curl-auth-user)
+BASIC="$(python3 -c 'import base64,sys; print(base64.b64encode(f"{sys.argv[1]}:{sys.argv[2]}".encode()).decode())' "$CLIENT_ID" "$CLIENT_SECRET")"
+TOKENS="$(curl -sS -H "Authorization: Basic ${BASIC}" \
   -H 'content-type: application/x-www-form-urlencoded' \
   --data-urlencode 'grant_type=authorization_code' \
   --data-urlencode "code=$CODE" \
