@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# OIDC authorization-code walkthrough against a running Keystone IdP.
+# Requires curl and python3. Token signing stays in oidc-provider/jose.
+set -euo pipefail
+
+ISSUER="${ISSUER:-http://localhost:3000}"
+CLIENT_ID="${CLIENT_ID:-keystone-demo}"
+CLIENT_SECRET="${CLIENT_SECRET:-local-demo-secret}"
+REDIRECT_URI="${REDIRECT_URI:-http://localhost:8080/callback}"
+USERNAME="${USERNAME:-michael}"
+PASSWORD="${PASSWORD:-changeme}"
+
+JAR="$(mktemp)"
+BODY="$(mktemp)"
+HDRS="$(mktemp)"
+trap 'rm -f "$JAR" "$BODY" "$HDRS"' EXIT
+
+python_json() {
+  python3 -c 'import json,sys; json.dump(json.load(sys.stdin), sys.stdout, indent=2); print()'
+}
+
+header_location() {
+  python3 - "$HDRS" << 'PY'
+from pathlib import Path
+import sys
+for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
+    if line.lower().startswith("location:"):
+        print(line.split(":", 1)[1].strip())
+        break
+PY
+}
+
+resolve_url() {
+  python3 - "$ISSUER" "$1" << 'PY'
+import sys
+from urllib.parse import urljoin
+print(urljoin(sys.argv[1].rstrip("/") + "/", sys.argv[2]))
+PY
+}
+
+echo "== Discovery"
+DISCOVERY="$(curl -sS "$ISSUER/.well-known/openid-configuration")"
+printf '%s\n' "$DISCOVERY" | python_json
+
+AUTHORIZATION_ENDPOINT="$(printf '%s' "$DISCOVERY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["authorization_endpoint"])')"
+TOKEN_ENDPOINT="$(printf '%s' "$DISCOVERY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token_endpoint"])')"
+USERINFO_ENDPOINT="$(printf '%s' "$DISCOVERY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["userinfo_endpoint"])')"
+
+AUTH_URL="$(python3 - "$AUTHORIZATION_ENDPOINT" "$CLIENT_ID" "$REDIRECT_URI" << 'PY'
+from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
+import sys
+endpoint, client_id, redirect_uri = sys.argv[1:4]
+parts = urlparse(endpoint)
+query = dict(parse_qsl(parts.query, keep_blank_values=True))
+query.update({
+    "client_id": client_id,
+    "redirect_uri": redirect_uri,
+    "response_type": "code",
+    "scope": "openid profile email",
+    "state": "walkthrough",
+})
+print(urlunparse(parts._replace(query=urlencode(query))))
+PY
+)"
+
+echo
+echo "== Authorization request"
+URL="$AUTH_URL"
+CALLBACK=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  set +e
+  curl -sS -c "$JAR" -b "$JAR" -D "$HDRS" -o "$BODY" --max-redirs 0 "$URL"
+  set -e
+  location="$(header_location)"
+
+  if [[ -z "$location" ]]; then
+    echo "No Location header from $URL" >&2
+    cat "$HDRS" >&2
+    cat "$BODY" >&2
+    exit 1
+  fi
+
+  if [[ "$location" == *"code="* ]]; then
+    CALLBACK="$location"
+    break
+  fi
+
+  if [[ "$location" == *"/interaction/"* && "$location" != *"/login" ]]; then
+    uid="$(python3 -c 'import sys,re; m=re.search(r"/interaction/([^/?#]+)", sys.argv[1]); print(m.group(1) if m else "")' "$location")"
+    echo "== Login as $USERNAME"
+    URL="$(resolve_url "/interaction/${uid}/login")"
+    set +e
+    curl -sS -c "$JAR" -b "$JAR" -D "$HDRS" -o "$BODY" --max-redirs 0 \
+      -X POST "$URL" \
+      -H 'content-type: application/x-www-form-urlencoded' \
+      --data-urlencode "username=$USERNAME" \
+      --data-urlencode "password=$PASSWORD"
+    set -e
+    location="$(header_location)"
+    if [[ -z "$location" ]]; then
+      echo "Login failed" >&2
+      cat "$BODY" >&2
+      exit 1
+    fi
+    if [[ "$location" == *"code="* ]]; then
+      CALLBACK="$location"
+      break
+    fi
+  fi
+
+  URL="$(resolve_url "$location")"
+done
+
+if [[ -z "$CALLBACK" ]]; then
+  echo "Did not receive an authorization code" >&2
+  exit 1
+fi
+
+echo "Callback: $CALLBACK"
+CODE="$(python3 -c 'from urllib.parse import urlparse, parse_qs; import sys; print(parse_qs(urlparse(sys.argv[1]).query).get("code", [""])[0])' "$CALLBACK")"
+if [[ -z "$CODE" ]]; then
+  echo "No code in callback URL" >&2
+  exit 1
+fi
+
+echo
+echo "== Token exchange"
+TOKENS="$(curl -sS -u "$CLIENT_ID:$CLIENT_SECRET" \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  --data-urlencode 'grant_type=authorization_code' \
+  --data-urlencode "code=$CODE" \
+  --data-urlencode "redirect_uri=$REDIRECT_URI" \
+  "$TOKEN_ENDPOINT")"
+printf '%s\n' "$TOKENS" | python_json
+
+ACCESS_TOKEN="$(printf '%s' "$TOKENS" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("access_token", ""))')"
+if [[ -z "$ACCESS_TOKEN" ]]; then
+  echo "Token endpoint did not return access_token" >&2
+  exit 1
+fi
+
+echo
+echo "== UserInfo"
+curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" "$USERINFO_ENDPOINT" | python_json
+
+echo
+echo "Done. The ID token is signed by oidc-provider via jose; this script only shows the token endpoint JSON."
