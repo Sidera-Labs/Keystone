@@ -82,7 +82,7 @@ export function loginPage({ uid, error }) {
         <input id="password" name="password" type="password" autocomplete="current-password" required>
         <button type="submit">Sign in</button>
       </form>
-      <p class="muted">Local demo user is documented in the README. SAML is not in v1.</p>
+      <p class="muted">Set KEYSTONE_DEMO_PASSWORD in .env. Placeholder passwords such as changeme are refused. SAML is not in v1.</p>
     `,
   });
 }

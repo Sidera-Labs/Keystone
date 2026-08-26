@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
 # OIDC authorization-code walkthrough against a running Keystone IdP.
 # Requires curl and python3. Token signing stays in oidc-provider/jose.
+# Password and client secret come from env — never shipped placeholders.
 set -euo pipefail
 
-ISSUER="${ISSUER:-http://localhost:3000}"
+ISSUER="${ISSUER:-http://127.0.0.1:3000}"
 CLIENT_ID="${CLIENT_ID:-keystone-demo}"
-CLIENT_SECRET="${CLIENT_SECRET:-local-demo-secret}"
+CLIENT_SECRET="${DEMO_CLIENT_SECRET:-${CLIENT_SECRET:-}}"
 REDIRECT_URI="${REDIRECT_URI:-http://localhost:8080/callback}"
 USERNAME="${USERNAME:-michael}"
-PASSWORD="${PASSWORD:-changeme}"
+PASSWORD="${KEYSTONE_DEMO_PASSWORD:-${PASSWORD:-}}"
+
+if [[ -z "$PASSWORD" || "$PASSWORD" == "changeme" ]]; then
+  echo "Set KEYSTONE_DEMO_PASSWORD (not changeme) before this walkthrough." >&2
+  exit 1
+fi
+if [[ -z "$CLIENT_SECRET" ]]; then
+  echo "Set DEMO_CLIENT_SECRET (or CLIENT_SECRET) before this walkthrough." >&2
+  exit 1
+fi
 
 JAR="$(mktemp)"
 BODY="$(mktemp)"

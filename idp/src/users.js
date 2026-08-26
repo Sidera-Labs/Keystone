@@ -1,9 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import bcrypt from 'bcryptjs';
+import { assertDemoPassword, isDeniedPassword } from './security.js';
 
 let users = [];
 
 export async function loadUsers({ filePath, demoPassword }) {
+  assertDemoPassword(demoPassword);
+
   const raw = JSON.parse(await readFile(filePath, 'utf8'));
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new Error(`No local users found in ${filePath}`);
@@ -30,6 +33,7 @@ export function findUserById(id) {
 }
 
 export async function verifyUser(username, password) {
+  if (isDeniedPassword(password)) return null;
   const user = users.find((entry) => entry.username === username);
   if (!user?.password_hash) return null;
   const ok = await bcrypt.compare(String(password || ''), user.password_hash);

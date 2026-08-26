@@ -2,15 +2,18 @@ services:
   idp:
     build: ./idp
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
       ISSUER: http://localhost:3000
       DEMO_CLIENT_ID: keystone-demo
-      DEMO_CLIENT_SECRET: local-demo-secret
+      DEMO_CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
       DEMO_REDIRECT_URI: http://localhost:8080/callback
-      KEYSTONE_DEMO_PASSWORD: changeme
+      # Labeled local-dev profile: shipped client secret is allowed only with this flag.
+      # Demo password is never changeme; set KEYSTONE_DEMO_PASSWORD in .env.
+      KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
+      KEYSTONE_DEMO_PASSWORD: ${KEYSTONE_DEMO_PASSWORD:-}
       DATA_DIR: /data
     volumes:
       - keystone-data:/data
@@ -20,14 +23,16 @@ services:
   demo-app:
     build: ./demo-app
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       NODE_ENV: production
       PORT: 8080
       ISSUER: http://localhost:3000
       CLIENT_ID: keystone-demo
-      CLIENT_SECRET: local-demo-secret
+      CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
       REDIRECT_URI: http://localhost:8080/callback
+      POST_LOGOUT_URI: http://localhost:8080/
+      KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
     extra_hosts:
       - "localhost:host-gateway"
     depends_on:

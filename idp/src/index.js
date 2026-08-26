@@ -5,6 +5,7 @@ import * as oidc from 'oidc-provider';
 import { loadOrCreateCookieKeys, loadOrCreateSigningJwks } from './keys.js';
 import { createProvider } from './provider.js';
 import { registerInteractionRoutes } from './routes.js';
+import { assertClientSecret, isDevProfile } from './security.js';
 import { loadUsers } from './users.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -14,8 +15,10 @@ const port = Number(process.env.PORT || 3000);
 const issuer = process.env.ISSUER || `http://localhost:${port}`;
 const dataDir = process.env.DATA_DIR || join(root, 'data');
 const usersFile = process.env.USERS_FILE || join(root, 'config', 'users.json');
-const demoPassword = process.env.KEYSTONE_DEMO_PASSWORD || 'changeme';
+const demoPassword = process.env.KEYSTONE_DEMO_PASSWORD || '';
+const demoClientSecret = process.env.DEMO_CLIENT_SECRET || '';
 
+assertClientSecret(demoClientSecret, { dev: isDevProfile() });
 await loadUsers({ filePath: usersFile, demoPassword });
 
 const jwks = await loadOrCreateSigningJwks(join(dataDir, 'jwks.json'));
@@ -27,12 +30,12 @@ if (cookieKeys.length === 0) {
   throw new Error('COOKIE_KEYS was set but empty');
 }
 
-const provider = createProvider({ oidc, issuer, jwks, cookieKeys });
+const provider = createProvider({ oidc, issuer, jwks, cookieKeys, clientSecret: demoClientSecret });
 const app = express();
 app.disable('x-powered-by');
 
 app.get('/healthz', (_req, res) => {
-  res.json({ ok: true, service: 'keystone-idp', issuer });
+  res.json({ ok: true, service: 'keystone-idp', issuer, dev: isDevProfile() });
 });
 
 registerInteractionRoutes(app, provider);

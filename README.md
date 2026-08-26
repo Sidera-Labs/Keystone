@@ -12,27 +12,27 @@ SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak O
 - OIDC discovery, authorization-code flow, ID token, and UserInfo
 - Signing keys generated at runtime with [`jose`](https://github.com/panva/jose) and served as JWKS
 - Protocol implementation via [`oidc-provider`](https://github.com/panva/node-oidc-provider) (no hand-rolled JWT crypto)
-- Demo relying party that logs in, exchanges the code, and shows verified ID token claims plus UserInfo
+- Demo relying party that logs in, shows verified claims, and has **Log out** (RP session + IdP end-session)
 
 ## Run with Docker Compose
 
-From the repo root:
+Compose publishes **loopback only**: `127.0.0.1:3000` (IdP) and `127.0.0.1:8080` (demo app).
 
 ```bash
+cp .env.example .env
+# set KEYSTONE_DEMO_PASSWORD to something that is not changeme/password/admin
+# optional: override DEMO_CLIENT_SECRET before anything other than this personal lab
 docker compose up --build
 ```
 
 Then open:
 
-- IdP discovery: http://localhost:3000/.well-known/openid-configuration
-- Demo app: http://localhost:8080/
+- IdP discovery: http://127.0.0.1:3000/.well-known/openid-configuration
+- Demo app: http://127.0.0.1:8080/
 
-Sign in as:
+Sign in as username `michael` with the password you set in `KEYSTONE_DEMO_PASSWORD`. The IdP **will not boot** (and will not issue codes) if that value is missing or on the denylist (`changeme`, `password`, `admin`, …). The login page does not pre-fill a password.
 
-- Username: `michael`
-- Password: `changeme`
-
-Those values are local-dev placeholders. Change `KEYSTONE_DEMO_PASSWORD` (and the demo client secret) before anything other than a personal lab. Signing keys and cookie keys are created on first boot under the `keystone-data` volume (`/data` in the IdP container). They are not in git.
+`KEYSTONE_DEV=1` (default compose) is the labeled local-dev profile: it allows the shipped `local-demo-secret` client secret. Unset `KEYSTONE_DEV` and set a unique `DEMO_CLIENT_SECRET` before anything other than a personal lab. Secrets are not in git. Signing/cookie keys stay on the `keystone-data` volume.
 
 Stop with Ctrl+C, or `docker compose down`. Add `-v` only if you also want to wipe generated keys.
 
@@ -41,6 +41,9 @@ Stop with Ctrl+C, or `docker compose down`. Add `-v` only if you also want to wi
 Needs Node.js 22+.
 
 ```bash
+export KEYSTONE_DEMO_PASSWORD='your-lab-password'
+export DEMO_CLIENT_SECRET='your-lab-secret'   # or KEYSTONE_DEV=1 with local-demo-secret
+
 # terminal 1
 cd idp
 npm install
@@ -56,18 +59,19 @@ Same URLs and demo user as above.
 
 ## OIDC curl walkthrough
 
-With the IdP running, either run the helper:
+With the IdP running, either run the helper (password from env, never a shipped default):
 
 ```bash
+export KEYSTONE_DEMO_PASSWORD='your-lab-password'
 bash scripts/oidc-walkthrough.sh
 ```
 
-or step through the authorization-code flow by hand.
+or step through the authorization-code flow by hand. Use `127.0.0.1` and the password you set — not `changeme`.
 
 ### 1. Discovery
 
 ```bash
-curl -sS http://localhost:3000/.well-known/openid-configuration
+curl -sS http://127.0.0.1:3000/.well-known/openid-configuration
 ```
 
 Note `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, and `jwks_uri`. Default paths are `/auth`, `/token`, `/me`, and `/jwks`.
@@ -76,7 +80,7 @@ Note `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, and `jwks_
 
 ```bash
 curl -sS -c cookies.txt -b cookies.txt -D - -o /dev/null \
-  'http://localhost:3000/auth?client_id=keystone-demo&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&response_type=code&scope=openid%20profile%20email&state=walkthrough'
+  'http://127.0.0.1:3000/auth?client_id=keystone-demo&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&response_type=code&scope=openid%20profile%20email&state=walkthrough'
 ```
 
 Follow the `Location` to `/interaction/<uid>` (the login page). Confidential demo client does not require PKCE; the demo app still uses PKCE.
@@ -85,23 +89,23 @@ Follow the `Location` to `/interaction/<uid>` (the login page). Confidential dem
 
 ```bash
 curl -sS -c cookies.txt -b cookies.txt -D - -o /dev/null \
-  -X POST 'http://localhost:3000/interaction/<uid>/login' \
+  -X POST 'http://127.0.0.1:3000/interaction/<uid>/login' \
   -H 'content-type: application/x-www-form-urlencoded' \
   --data-urlencode 'username=michael' \
-  --data-urlencode 'password=changeme'
+  --data-urlencode "password=$KEYSTONE_DEMO_PASSWORD"
 ```
 
-Follow redirects until the callback URL contains `code=`.
+Follow redirects until the callback URL contains `code=`. The demo app then 303s to `/` so the code does not linger in the query string.
 
 ### 4. Token exchange
 
 ```bash
-curl -sS -u 'keystone-demo:local-demo-secret' \
+curl -sS -u "keystone-demo:${DEMO_CLIENT_SECRET:-local-demo-secret}" \
   -H 'content-type: application/x-www-form-urlencoded' \
   --data-urlencode 'grant_type=authorization_code' \
   --data-urlencode 'code=<authorization-code>' \
   --data-urlencode 'redirect_uri=http://localhost:8080/callback' \
-  http://localhost:3000/token
+  http://127.0.0.1:3000/token
 ```
 
 The JSON includes `id_token` and `access_token`. oidc-provider signs the ID token with the runtime JWKS key.
@@ -110,22 +114,24 @@ The JSON includes `id_token` and `access_token`. oidc-provider signs the ID toke
 
 ```bash
 curl -sS -H 'Authorization: Bearer <access_token>' \
-  http://localhost:3000/me
+  http://127.0.0.1:3000/me
 ```
 
 You should see `sub`, `name`, `preferred_username`, `email`, and `email_verified` for the local user.
 
 ## Demo client
 
-| Field | Local value |
+| Field | Local-dev value |
 | --- | --- |
 | client_id | `keystone-demo` |
-| client_secret | `local-demo-secret` |
+| client_secret | override `DEMO_CLIENT_SECRET`; `local-demo-secret` only with `KEYSTONE_DEV=1` |
 | redirect_uri | `http://localhost:8080/callback` |
 | grant | authorization_code |
 | scopes | `openid profile email` |
 
 Override with environment variables (`DEMO_CLIENT_ID`, `DEMO_CLIENT_SECRET`, `DEMO_REDIRECT_URI` on the IdP; matching `CLIENT_*` / `REDIRECT_URI` on the demo app). Do not commit a real `.env` or production secrets.
+
+After a successful login the demo app shows **Log out**. That clears the RP session cookie and sends you to the IdP `/session/end`. `/` then has no ID token claims.
 
 ## Layout
 
@@ -133,7 +139,7 @@ Override with environment variables (`DEMO_CLIENT_ID`, `DEMO_CLIENT_SECRET`, `DE
 idp/                 OIDC provider (express + oidc-provider)
 demo-app/            Relying party (express + openid-client)
 scripts/             curl OIDC walkthrough
-docker-compose.yml   IdP on :3000, demo app on :8080
+docker-compose.yml   IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 ```
 
 ## Roadmap

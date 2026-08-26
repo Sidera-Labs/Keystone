@@ -1,26 +1,29 @@
 import { findUserById } from './users.js';
 
-export function createProvider({ oidc, issuer, jwks, cookieKeys }) {
+export function createProvider({ oidc, issuer, jwks, cookieKeys, clientSecret }) {
   const clientId = process.env.DEMO_CLIENT_ID || 'keystone-demo';
-  const clientSecret = process.env.DEMO_CLIENT_SECRET || 'local-demo-secret';
+  const secret = clientSecret || process.env.DEMO_CLIENT_SECRET;
   const redirectUri = process.env.DEMO_REDIRECT_URI || 'http://localhost:8080/callback';
+  const postLogout = process.env.DEMO_POST_LOGOUT_URI || 'http://localhost:8080/';
 
   return new oidc.Provider(issuer, {
     clients: [
       {
         client_id: clientId,
-        client_secret: clientSecret,
+        client_secret: secret,
         client_name: 'Keystone Demo App',
         grant_types: ['authorization_code'],
         response_types: ['code'],
         redirect_uris: [redirectUri],
-        post_logout_redirect_uris: ['http://localhost:8080/'],
+        post_logout_redirect_uris: [postLogout],
         token_endpoint_auth_method: 'client_secret_basic',
         scope: 'openid profile email',
       },
     ],
     cookies: {
       keys: cookieKeys,
+      short: { httpOnly: true, sameSite: 'lax', signed: true },
+      long: { httpOnly: true, sameSite: 'lax', signed: true },
     },
     jwks,
     claims: {
