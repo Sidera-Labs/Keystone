@@ -150,3 +150,12 @@ docker-compose.yml   IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 - SAML 2.0 IdP (later)
 - Durable user store beyond a JSON file
 - Extra first-party apps besides the demo RP
+
+## Security CI
+
+Pushes to `main` and pull requests run [`.github/workflows/security.yml`](.github/workflows/security.yml). These jobs do not need GitHub Advanced Security.
+
+1. **gitleaks** — scans the repo for committed secrets (keys, tokens, passwords). This job runs first.
+2. **npm audit** — after gitleaks, runs in `idp/` and `demo-app/`. Installs from `package-lock.json` when present (`npm ci`) and fails the check on **high** or **critical** advisories (`npm audit --audit-level=high`). Moderate findings do not fail the PR. Lockfiles are the audit seatbelt; if one is missing, CI installs from `package.json` and still uses the high-only fail threshold.
+
+This is SAST only: no DAST, exploit payloads, or live scanning. See the Actions tab for reports.
