@@ -21,4 +21,6 @@ jobs:
         working-directory: ${{ matrix.dir }}
         env:
           KEYSTONE_DEMO_PASSWORD: test-password-ok
-        run: node --test src
+          DEMO_CLIENT_SECRET: ci-test-client-secret
+          KEYSTONE_DEV: "1"
+        run: node --test src/*.test.js
