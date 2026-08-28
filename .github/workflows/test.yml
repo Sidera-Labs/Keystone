@@ -9,15 +9,16 @@ jobs:
       fail-fast: false
       matrix:
         dir: [idp, demo-app]
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm install
-      - run: node --test src/*.test.js
+      - name: Install
+        working-directory: ${{ matrix.dir }}
+        run: npm install
+      - name: Test
+        working-directory: ${{ matrix.dir }}
         env:
           KEYSTONE_DEMO_PASSWORD: test-password-ok
+        run: node --test src
