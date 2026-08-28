@@ -55,7 +55,8 @@ test('login page has error, logout is not a local form, password is not embedded
   assert.match(html, /class="error"/);
   assert.match(html, /Invalid username or password/);
   assert.match(html, /name="password"/);
-  assert.doesNotMatch(html.toLowerCase(), /changeme/);
+  assert.doesNotMatch(html, /value=["']changeme["']/i);
+  assert.match(html.toLowerCase(), /changeme are refused/);
   assert.doesNotMatch(html.toLowerCase(), /password123/);
   assert.doesNotMatch(html.toLowerCase(), /local-demo-secret/);
   assert.doesNotMatch(html, /action="\/logout"/);
