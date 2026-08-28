@@ -6,6 +6,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         dir: [idp, demo-app]
     defaults:
@@ -18,3 +19,5 @@ jobs:
           node-version: "22"
       - run: npm install
       - run: node --test src/*.test.js
+        env:
+          KEYSTONE_DEMO_PASSWORD: test-password-ok

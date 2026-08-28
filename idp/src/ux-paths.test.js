@@ -10,7 +10,7 @@ import { errorPage, loginPage } from './views.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const shippedUsers = join(here, '..', 'config', 'users.json');
-const demoPassword = process.env.KEYSTONE_DEMO_PASSWORD || 'changeme';
+const demoPassword = process.env.KEYSTONE_DEMO_PASSWORD || 'test-password-ok';
 
 test('first-run empty users file is rejected', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'ks-'));
@@ -44,7 +44,7 @@ test('wrong password, empty password, and unknown user are denied', async () => 
   assert.equal('password_hash' in (await verifyUser('michael', 'test-password-ok')), true);
 });
 
-test('shipped users.json has no password_hash; demo password is the documented placeholder', async () => {
+test('shipped users.json has no password_hash; operator demo password verifies', async () => {
   await loadUsers({ filePath: shippedUsers, demoPassword });
   assert.equal(await verifyUser('michael', 'wrong'), null);
   assert.ok(await verifyUser('michael', demoPassword));
