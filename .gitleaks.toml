@@ -1,0 +1,16 @@
+title = "Keystone"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Shipped local-dev placeholders, not live credentials"
+regexes = [
+    '''local-demo-secret''',
+    '''test-password-ok''',
+    '''correct-horse-lab-only''',
+]
+paths = [
+    '''(^|/)\.gitleaks\.toml$''',
+    '''(^|/)\.env\.example$''',
+]

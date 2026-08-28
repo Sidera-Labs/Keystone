@@ -5,13 +5,29 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: idp
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [idp, demo-app]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm install
-      - run: node --test src/*.test.js
+      - name: Install
+        working-directory: ${{ matrix.dir }}
+        run: npm install
+      - name: Test
+        working-directory: ${{ matrix.dir }}
+        env:
+          KEYSTONE_DEMO_PASSWORD: test-password-ok
+          DEMO_CLIENT_SECRET: ci-test-client-secret
+          KEYSTONE_DEV: "1"
+        run: |
+          shopt -s nullglob
+          tests=(src/*.test.js)
+          if [ ${#tests[@]} -eq 0 ]; then
+            echo "no src/*.test.js files" >&2
+            exit 1
+          fi
+          node --test "${tests[@]}"

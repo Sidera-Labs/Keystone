@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test src/security.test.js"
+    "test": "node --test src"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

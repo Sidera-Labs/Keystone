@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import express from 'express';
 import * as client from 'openid-client';
+import { allowInsecureHttpIssuer } from './loopback-http.js';
 
 function isDevProfile() {
   const v = String(process.env.KEYSTONE_DEV || '').trim().toLowerCase();
@@ -84,7 +85,11 @@ function clearSessionCookie(res) {
 
 async function getConfig() {
   if (!config) {
-    config = await client.discovery(issuer, clientId, clientSecret);
+    const opts = {};
+    if (allowInsecureHttpIssuer(issuer)) {
+      opts.execute = [client.allowInsecureRequests];
+    }
+    config = await client.discovery(issuer, clientId, clientSecret, undefined, opts);
   }
   return config;
 }
