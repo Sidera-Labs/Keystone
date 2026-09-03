@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test src"
+    "test": "node --test src",
+    "user": "node bin/keystone-user.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
