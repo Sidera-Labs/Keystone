@@ -97,12 +97,24 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 
   if [[ "$location" == *"/interaction/"* && "$location" != *"/login" ]]; then
     uid="$(python3 -c 'import sys,re; m=re.search(r"/interaction/([^/?#]+)", sys.argv[1]); print(m.group(1) if m else "")' "$location")"
+
+    # Fetch the login page first: it sets the CSRF cookie and carries the
+    # matching hidden field. The POST is rejected without both halves.
+    curl -sS -c "$JAR" -b "$JAR" -o "$BODY" "$(resolve_url "/interaction/${uid}")"
+    CSRF="$(python3 -c 'import sys,re; m=re.search(r"name=\"csrf_token\" value=\"([^\"]*)\"", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$BODY")"
+    if [[ -z "$CSRF" ]]; then
+      echo "No csrf_token on the login page" >&2
+      cat "$BODY" >&2
+      exit 1
+    fi
+
     echo "== Login as $USERNAME"
     URL="$(resolve_url "/interaction/${uid}/login")"
     set +e
     curl -sS -c "$JAR" -b "$JAR" -D "$HDRS" -o "$BODY" --max-redirs 0 \
       -X POST "$URL" \
       -H 'content-type: application/x-www-form-urlencoded' \
+      --data-urlencode "csrf_token=$CSRF" \
       --data-urlencode "username=$USERNAME" \
       --data-urlencode "password=$PASSWORD"
     set -e

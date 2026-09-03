@@ -44,7 +44,3 @@ export function assertClientSecret(secret, { dev = isDevProfile() } = {}) {
     );
   }
 }
-
-export function isDeniedPassword(password) {
-  return PASSWORD_DENYLIST.has(String(password || '').toLowerCase());
-}

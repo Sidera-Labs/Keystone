@@ -67,7 +67,7 @@ function layout({ title, body }) {
 </html>`;
 }
 
-export function loginPage({ uid, error }) {
+export function loginPage({ uid, error, csrfToken = '' }) {
   const errorHtml = error ? `<p class="error">${escapeHtml(error)}</p>` : '';
   return layout({
     title: 'Sign in to Keystone',
@@ -76,6 +76,7 @@ export function loginPage({ uid, error }) {
       <p>Sign in with a local user to continue.</p>
       ${errorHtml}
       <form method="post" action="/interaction/${encodeURIComponent(uid)}/login">
+        <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
         <label for="username">Username</label>
         <input id="username" name="username" autocomplete="username" required autofocus>
         <label for="password">Password</label>

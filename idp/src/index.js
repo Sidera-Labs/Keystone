@@ -4,7 +4,7 @@ import express from 'express';
 import * as oidc from 'oidc-provider';
 import { loadOrCreateCookieKeys, loadOrCreateSigningJwks } from './keys.js';
 import { createProvider } from './provider.js';
-import { registerInteractionRoutes } from './routes.js';
+import { registerErrorHandler, registerInteractionRoutes } from './routes.js';
 import { assertClientSecret, isDevProfile } from './security.js';
 import { loadUsers } from './users.js';
 
@@ -34,12 +34,23 @@ const provider = createProvider({ oidc, issuer, jwks, cookieKeys, clientSecret: 
 const app = express();
 app.disable('x-powered-by');
 
+// oidc-provider builds the absolute URLs in the discovery document from the
+// request Host header, so reaching the IdP by a different name (127.0.0.1 vs
+// localhost, or a container alias) advertises endpoints under that name while
+// `issuer` stays fixed. Pin the host so one issuer means one stable document.
+const issuerHost = new URL(issuer).host;
+app.use((req, _res, next) => {
+  req.headers.host = issuerHost;
+  next();
+});
+
 app.get('/healthz', (_req, res) => {
   res.json({ ok: true, service: 'keystone-idp', issuer, dev: isDevProfile() });
 });
 
 registerInteractionRoutes(app, provider);
 app.use(provider.callback());
+registerErrorHandler(app);
 
 app.listen(port, () => {
   console.log(`Keystone IdP listening on ${issuer}`);

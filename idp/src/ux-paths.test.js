@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import bcrypt from 'bcryptjs';
 import { loadOrCreateCookieKeys } from './keys.js';
 import { findUserById, loadUsers, verifyUser } from './users.js';
 import { errorPage, loginPage } from './views.js';
@@ -41,7 +42,8 @@ test('wrong password, empty password, and unknown user are denied', async () => 
   assert.ok(user);
   assert.equal(user.username, 'michael');
   assert.equal(findUserById(user.id).username, 'michael');
-  assert.equal('password_hash' in (await verifyUser('michael', 'test-password-ok')), true);
+  assert.equal('password_hash' in user, false, 'auth path must not hand back the hash');
+  assert.equal('password_hash' in findUserById(user.id), false);
 });
 
 test('shipped users.json has no password_hash; operator demo password verifies', async () => {
@@ -51,10 +53,11 @@ test('shipped users.json has no password_hash; operator demo password verifies',
 });
 
 test('login page has error, logout is not a local form, password is not embedded', () => {
-  const html = loginPage({ uid: 'abc', error: 'Invalid username or password' });
+  const html = loginPage({ uid: 'abc', error: 'Invalid username or password', csrfToken: 'tok123' });
   assert.match(html, /class="error"/);
   assert.match(html, /Invalid username or password/);
   assert.match(html, /name="password"/);
+  assert.match(html, /name="csrf_token" value="tok123"/);
   assert.doesNotMatch(html, /value=["']changeme["']/i);
   assert.match(html.toLowerCase(), /changeme are refused/);
   assert.doesNotMatch(html.toLowerCase(), /password123/);
@@ -82,4 +85,49 @@ test('first-run cookie keys are written only inside the data dir', async () => {
   assert.equal(keys.length, 1);
   assert.equal(keys[0].length, 64);
   assert.deepEqual(await readdir(dir), ['cookie-keys.txt']);
+});
+
+test('login form escapes a CSRF token so it cannot break out of the attribute', () => {
+  const html = loginPage({ uid: 'abc', csrfToken: '"><script>alert(1)</script>' });
+  assert.doesNotMatch(html, /<script>alert/);
+  assert.match(html, /&quot;&gt;&lt;script&gt;/);
+});
+
+test('a second user without password_hash is refused rather than sharing one password', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ks-'));
+  const filePath = join(dir, 'users.json');
+  await writeFile(filePath, JSON.stringify([
+    { id: 'a', username: 'ann' },
+    { id: 'b', username: 'bob' },
+  ]));
+  await assert.rejects(
+    () => loadUsers({ filePath, demoPassword: 'test-password-ok' }),
+    /would all share/,
+  );
+});
+
+test('a user whose own password_hash is a denylisted password is refused at load', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ks-'));
+  const filePath = join(dir, 'users.json');
+  await writeFile(filePath, JSON.stringify([
+    { id: 'a', username: 'ann', password_hash: bcrypt.hashSync('changeme', 10) },
+  ]));
+  await assert.rejects(
+    () => loadUsers({ filePath, demoPassword: 'test-password-ok' }),
+    /denylisted password \(changeme\)/,
+  );
+});
+
+test('an unknown username costs the same bcrypt work as a real one', async () => {
+  await loadUsers({ filePath: shippedUsers, demoPassword: 'test-password-ok' });
+  const sample = async (username) => {
+    const started = process.hrtime.bigint();
+    for (let i = 0; i < 5; i++) await verifyUser(username, 'wrong-password');
+    return Number(process.hrtime.bigint() - started) / 5 / 1e6;
+  };
+  const known = await sample('michael');
+  const unknown = await sample('nobody-at-all');
+  assert.ok(known > 5, `expected real bcrypt work, got ${known.toFixed(2)}ms`);
+  const ratio = Math.max(known, unknown) / Math.min(known, unknown);
+  assert.ok(ratio < 3, `known ${known.toFixed(2)}ms vs unknown ${unknown.toFixed(2)}ms is a timing oracle`);
 });

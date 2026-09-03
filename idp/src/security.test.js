@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import {
-  assertClientSecret,
-  assertDemoPassword,
-  isDeniedPassword,
-} from './security.js';
+import { assertClientSecret, assertDemoPassword } from './security.js';
 
 describe('demo password denylist', () => {
   it('refuses changeme and empty', () => {
     assert.throws(() => assertDemoPassword('changeme'));
     assert.throws(() => assertDemoPassword(''));
     assert.throws(() => assertDemoPassword('password'));
-    assert.equal(isDeniedPassword('changeme'), true);
+    assert.throws(() => assertDemoPassword('CHANGEME'));
   });
 
   it('accepts an operator-set password', () => {
