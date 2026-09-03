@@ -41,16 +41,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.workspace }}/package-lock.json
       - name: Install dependencies
         working-directory: ${{ matrix.workspace }}
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            echo "::warning::package-lock.json missing in ${{ matrix.workspace }}; installing from package.json."
-            echo "npm audit uses --audit-level=high so moderate findings will not fail the PR."
-            npm install --ignore-scripts
-          fi
-      - name: npm audit (high and critical)
+        run: npm ci --ignore-scripts
+      - name: npm audit (moderate and above)
         working-directory: ${{ matrix.workspace }}
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=moderate

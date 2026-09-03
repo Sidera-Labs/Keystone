@@ -13,6 +13,7 @@ SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak O
 - Signing keys generated at runtime with [`jose`](https://github.com/panva/jose) and served as JWKS
 - Protocol implementation via [`oidc-provider`](https://github.com/panva/node-oidc-provider) (no hand-rolled JWT crypto)
 - Demo relying party that logs in, shows verified claims, and has **Log out** (RP session + IdP end-session)
+- Brute-force throttle on the login form, CSRF-protected sign-in, and constant-time credential checks
 
 ## Run with Docker Compose
 
@@ -35,6 +36,19 @@ Sign in as username `michael` with the password you set in `KEYSTONE_DEMO_PASSWO
 `KEYSTONE_DEV=1` (default compose) is the labeled local-dev profile: it allows the shipped `local-demo-secret` client secret. Unset `KEYSTONE_DEV` and set a unique `DEMO_CLIENT_SECRET` before anything other than a personal lab. Secrets are not in git. Signing/cookie keys stay on the `keystone-data` volume.
 
 Stop with Ctrl+C, or `docker compose down`. Add `-v` only if you also want to wipe generated keys.
+
+The containers run as the unprivileged `node` user, and `/data` is created
+owned by that user so the `keystone-data` volume inherits it. A volume created
+by an older root-running image keeps its old ownership and the IdP will fail to
+write its keys -- `docker compose down -v` once to recreate it.
+
+Compose no longer maps `localhost` into the containers. The browser reaches the
+IdP at the published `http://localhost:3000` while the demo app reaches it over
+the compose network at `http://idp:3000` (`IDP_INTERNAL_URL`). The issuer that
+tokens are validated against stays the public one either way, and ports stay
+bound to loopback. The previous `extra_hosts: localhost:host-gateway` only
+worked where the host gateway can reach a loopback-published port, which rules
+out Linux.
 
 ## Run without Docker
 
@@ -87,13 +101,27 @@ Follow the `Location` to `/interaction/<uid>` (the login page). Confidential dem
 
 ### 3. Login
 
+Fetch the login page first. It sets a `SameSite=Strict` CSRF cookie and carries
+the matching `csrf_token` field; the POST is refused with 403 without both.
+
+```bash
+curl -sS -c cookies.txt -b cookies.txt \
+  'http://127.0.0.1:3000/interaction/<uid>' \
+  | grep -o 'name="csrf_token" value="[^"]*"'
+```
+
 ```bash
 curl -sS -c cookies.txt -b cookies.txt -D - -o /dev/null \
   -X POST 'http://127.0.0.1:3000/interaction/<uid>/login' \
   -H 'content-type: application/x-www-form-urlencoded' \
+  --data-urlencode 'csrf_token=<csrf_token>' \
   --data-urlencode 'username=michael' \
   --data-urlencode "password=$KEYSTONE_DEMO_PASSWORD"
 ```
+
+The token rotates on each re-render, so read a fresh one from the response if
+a sign-in attempt fails. Five failed attempts for the same username or client
+address earn a `429` with `Retry-After` for 15 minutes.
 
 Follow redirects until the callback URL contains `code=`. The demo app then 303s to `/` so the code does not linger in the query string.
 
@@ -134,6 +162,13 @@ You should see `sub`, `name`, `preferred_username`, `email`, and `email_verified
 
 Override with environment variables (`DEMO_CLIENT_ID`, `DEMO_CLIENT_SECRET`, `DEMO_REDIRECT_URI` on the IdP; matching `CLIENT_*` / `REDIRECT_URI` on the demo app). Do not commit a real `.env` or production secrets.
 
+`IDP_INTERNAL_URL` (demo app, optional) is the address this process uses to
+reach the IdP when it differs from the public `ISSUER` -- the compose network
+hop. Only the back-channel calls (token, UserInfo, JWKS) move; the browser
+still follows the public authorization and end-session URLs, and the issuer in
+the ID token is unchanged. Plain HTTP to a non-loopback host needs
+`KEYSTONE_DEV=1`.
+
 After a successful login the demo app shows **Log out**. That clears the RP session cookie and sends you to the IdP `/session/end`. `/` then has no ID token claims.
 
 ## Layout
@@ -141,7 +176,7 @@ After a successful login the demo app shows **Log out**. That clears the RP sess
 ```
 idp/                 OIDC provider (express + oidc-provider)
 demo-app/            Relying party (express + openid-client)
-scripts/             curl OIDC walkthrough
+scripts/             curl OIDC walkthrough, login-throttle check
 docker-compose.yml   IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 ```
 
@@ -151,11 +186,39 @@ docker-compose.yml   IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 - Durable user store beyond a JSON file
 - Extra first-party apps besides the demo RP
 
+## Security posture
+
+What v1 does and does not defend against, so the gaps are on the record:
+
+| Control | Status |
+| --- | --- |
+| Password storage | bcrypt, cost 10 |
+| Failed-login throttle | 5 attempts per username and per client address, then a 15-minute `429` |
+| Username enumeration | Every attempt pays the same bcrypt cost, so a miss and a hit are indistinguishable by timing |
+| Login CSRF | Double-submit token in a `SameSite=Strict` cookie, compared in constant time |
+| Placeholder credentials | Refused at boot -- including a `password_hash` a user file supplies for a denylisted password |
+| Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
+| Container | Runs as the unprivileged `node` user, dependencies installed from a lockfile with `--ignore-scripts` |
+
+Not covered in v1: TLS termination, multi-factor authentication, account
+lockout notification, a durable session or throttle store (counters are
+per-process, so a multi-instance deployment needs a shared one), and any
+password policy beyond the placeholder denylist.
+
 ## Security CI
 
 Pushes to `main` and pull requests run [`.github/workflows/security.yml`](.github/workflows/security.yml). These jobs do not need GitHub Advanced Security.
 
 1. **gitleaks** — scans the repo for committed secrets (keys, tokens, passwords). This job runs first.
-2. **npm audit** — after gitleaks, runs in `idp/` and `demo-app/`. Installs from `package-lock.json` when present (`npm ci`) and fails the check on **high** or **critical** advisories (`npm audit --audit-level=high`). Moderate findings do not fail the PR. Lockfiles are the audit seatbelt; if one is missing, CI installs from `package.json` and still uses the high-only fail threshold.
+2. **npm audit** — after gitleaks, runs in `idp/` and `demo-app/`. Both packages commit a `package-lock.json`, so CI installs with `npm ci --ignore-scripts` and fails on **moderate** or worse (`npm audit --audit-level=moderate`). Dependabot opens weekly update PRs for npm, Actions, and the base images.
 
 This is SAST only: no DAST, exploit payloads, or live scanning. See the Actions tab for reports.
+
+`.github/workflows/test.yml` runs alongside it:
+
+1. **unit** — `node --test` in each package.
+2. **integration** — boots the IdP and runs `scripts/oidc-walkthrough.sh` (discovery, authorization code, CSRF login, token exchange, UserInfo) plus `scripts/check-throttle.sh`, which fails the build if a brute-force run is not locked out.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

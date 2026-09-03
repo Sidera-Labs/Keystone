@@ -16,5 +16,8 @@
     "express": "^4.21.2",
     "jose": "^6.0.12",
     "oidc-provider": "^9.11.5"
+  },
+  "overrides": {
+    "qs": "^6.16.0"
   }
 }
