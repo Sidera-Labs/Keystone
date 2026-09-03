@@ -62,3 +62,20 @@ export function applyChannelOrigins(metadata, { publicOrigin, internalOrigin = n
 }
 
 export { BACK_CHANNEL_ENDPOINTS, FRONT_CHANNEL_ENDPOINTS };
+
+/**
+ * The callback URL to hand openid-client, built from the registered redirect
+ * URI plus whatever query the IdP sent back.
+ *
+ * Deriving it from the incoming request instead would break behind a TLS
+ * terminator: the request arrives as plain HTTP, so the token request would
+ * carry `http://host/callback` while the client is registered with
+ * `https://host/callback`, and the authorization code would be rejected.
+ */
+export function callbackUrlFor(redirectUri, originalUrl) {
+  const url = new URL(String(redirectUri));
+  const queryStart = String(originalUrl ?? '').indexOf('?');
+  url.search = queryStart === -1 ? '' : String(originalUrl).slice(queryStart);
+  url.hash = '';
+  return url;
+}

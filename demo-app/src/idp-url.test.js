@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyChannelOrigins, rewriteOrigin } from './idp-url.js';
+import { applyChannelOrigins, callbackUrlFor, rewriteOrigin } from './idp-url.js';
 
 const PUBLIC_METADATA = {
   issuer: 'http://localhost:3000',
@@ -70,4 +70,32 @@ test('the source metadata is not mutated', () => {
   const before = { ...PUBLIC_METADATA };
   applyChannelOrigins(PUBLIC_METADATA, { publicOrigin: PUBLIC, internalOrigin: INTERNAL });
   assert.deepEqual(PUBLIC_METADATA, before);
+});
+
+test('the callback URL keeps the registered scheme, not the request scheme', () => {
+  // Behind a TLS terminator the request arrives as plain HTTP; deriving the
+  // URL from it would send a redirect_uri the IdP has not registered.
+  const url = callbackUrlFor('https://localhost:8443/callback', '/callback?code=abc&state=xyz');
+  assert.equal(url.protocol, 'https:');
+  assert.equal(url.host, 'localhost:8443');
+  assert.equal(url.pathname, '/callback');
+  assert.equal(url.searchParams.get('code'), 'abc');
+  assert.equal(url.searchParams.get('state'), 'xyz');
+  assert.equal(url.href, 'https://localhost:8443/callback?code=abc&state=xyz');
+});
+
+test('the plain HTTP profile is unchanged', () => {
+  const url = callbackUrlFor('http://localhost:8080/callback', '/callback?code=abc');
+  assert.equal(url.href, 'http://localhost:8080/callback?code=abc');
+});
+
+test('a callback with no query yields no stray question mark', () => {
+  assert.equal(callbackUrlFor('https://localhost:8443/callback', '/callback').href,
+    'https://localhost:8443/callback');
+});
+
+test('the registered path wins over a path the request invents', () => {
+  const url = callbackUrlFor('https://localhost:8443/callback', '/somewhere/else?code=abc');
+  assert.equal(url.pathname, '/callback');
+  assert.equal(url.searchParams.get('code'), 'abc');
 });

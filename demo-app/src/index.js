@@ -2,7 +2,13 @@ import { randomBytes } from 'node:crypto';
 import express from 'express';
 import * as client from 'openid-client';
 import { allowInsecureHttpIssuer } from './loopback-http.js';
-import { applyChannelOrigins } from './idp-url.js';
+import { applyChannelOrigins, callbackUrlFor } from './idp-url.js';
+import {
+  SESSION_COOKIE,
+  clearedSessionCookie,
+  sessionCookie,
+  usesSecureCookies,
+} from './session-cookie.js';
 
 function isDevProfile() {
   const v = String(process.env.KEYSTONE_DEV || '').trim().toLowerCase();
@@ -46,7 +52,8 @@ const PENDING_TTL_MS = 10 * 60 * 1000;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const pending = new Map();
 const sessions = new Map();
-const COOKIE = 'ks_sid';
+const COOKIE = SESSION_COOKIE;
+const secureCookies = usesSecureCookies(redirectUri);
 let config;
 
 /** Both maps are per-process and unbounded without this. */
@@ -90,11 +97,11 @@ function readCookie(req, name) {
 }
 
 function setSessionCookie(res, sid) {
-  res.setHeader('Set-Cookie', `${COOKIE}=${encodeURIComponent(sid)}; HttpOnly; SameSite=Lax; Path=/`);
+  res.setHeader('Set-Cookie', sessionCookie(sid, { secure: secureCookies }));
 }
 
 function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+  res.setHeader('Set-Cookie', clearedSessionCookie({ secure: secureCookies }));
 }
 
 async function getConfig() {
@@ -197,7 +204,7 @@ app.get('/login', async (_req, res, next) => {
 app.get('/callback', async (req, res, next) => {
   try {
     const oidcConfig = await getConfig();
-    const currentUrl = new URL(req.originalUrl, `http://${req.get('host')}`);
+    const currentUrl = callbackUrlFor(redirectUri, req.originalUrl);
     const state = currentUrl.searchParams.get('state');
     const stored = state && pending.get(state);
     if (!stored) {
