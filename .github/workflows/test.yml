@@ -75,6 +75,10 @@ jobs:
       - name: Login throttle locks out a brute-force run
         run: bash scripts/check-throttle.sh
 
+      # Manages its own IdP on a spare port, so it does not disturb the one above.
+      - name: A signed-in session survives an IdP restart
+        run: bash scripts/check-persistence.sh
+
       - name: Stop IdP
         if: always()
         run: |

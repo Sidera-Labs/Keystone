@@ -1,0 +1,46 @@
+# Optional HTTPS profile. The default compose file stays plain HTTP on
+# loopback so a first run needs no certificate trust.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up --build
+#
+# Then trust Caddy's local CA once:
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml exec caddy caddy trust
+#
+# IdP:      https://localhost:3443
+# Demo app: https://localhost:8443
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:3443:3443"
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      idp:
+        condition: service_healthy
+
+  idp:
+    ports: !reset []
+    environment:
+      ISSUER: https://localhost:3443
+      DEMO_REDIRECT_URI: https://localhost:8443/callback
+      DEMO_POST_LOGOUT_URI: https://localhost:8443/
+      # Caddy terminates TLS, so the scheme and client address arrive in
+      # X-Forwarded-*. Only safe because there really is a proxy in front.
+      KEYSTONE_TRUST_PROXY: "1"
+
+  demo-app:
+    ports: !reset []
+    environment:
+      ISSUER: https://localhost:3443
+      IDP_INTERNAL_URL: http://idp:3000
+      REDIRECT_URI: https://localhost:8443/callback
+      POST_LOGOUT_URI: https://localhost:8443/
+
+volumes:
+  caddy-data:
+  caddy-config:

@@ -14,6 +14,9 @@ SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak O
 - Protocol implementation via [`oidc-provider`](https://github.com/panva/node-oidc-provider) (no hand-rolled JWT crypto)
 - Demo relying party that logs in, shows verified claims, and has **Log out** (RP session + IdP end-session)
 - Brute-force throttle on the login form, CSRF-protected sign-in, and constant-time credential checks
+- Durable state: sessions, grants, codes and tokens in SQLite on the data volume, so a restart does not sign everyone out
+- `npm run user` to add users and set passwords without hand-editing JSON
+- Optional HTTPS profile behind Caddy
 
 ## Run with Docker Compose
 
@@ -49,6 +52,67 @@ tokens are validated against stays the public one either way, and ports stay
 bound to loopback. The previous `extra_hosts: localhost:host-gateway` only
 worked where the host gateway can reach a loopback-published port, which rules
 out Linux.
+
+## Managing users
+
+`idp/config/users.json` is the user list. Edit it with the CLI rather than by
+hand -- it generates the bcrypt hash, rejects placeholder and short passwords,
+and writes atomically.
+
+```bash
+cd idp
+npm run user list
+npm run user add ann --email ann@example.com --name "Ann Example" --email-verified
+npm run user passwd ann
+npm run user remove ann
+```
+
+The password is prompted for with echo off, or taken from
+`KEYSTONE_NEW_PASSWORD` when stdin is not a terminal. It is never passed as an
+argument, which would leave it in shell history and the process list.
+
+A user with its own `password_hash` ignores `KEYSTONE_DEMO_PASSWORD`. Exactly
+one user may go without a hash and fall back to that variable; a second one is
+refused at boot rather than silently sharing a password.
+
+## State and storage
+
+Everything durable lives in `DATA_DIR` (the `keystone-data` volume under
+compose), all at mode 0600:
+
+| File | Contents |
+| --- | --- |
+| `jwks.json` | Signing key |
+| `cookie-keys.txt` | Cookie signing keys |
+| `state.db` | Sessions, grants, authorization codes, tokens |
+
+`state.db` is SQLite via the built-in `node:sqlite` module, so there is no
+dependency and no native build -- the images install with `--ignore-scripts`.
+Node prints an `ExperimentalWarning` for it on 22; the module is stable from
+Node 24. Expired rows are pruned every 10 minutes and ignored on read.
+
+Login-throttle counters are still per-process and are not in `state.db`, so a
+restart forgives them and a second instance would not share them.
+
+## Optional HTTPS
+
+The default profile is plain HTTP on loopback so a first run needs no
+certificate trust. To put Caddy in front with TLS:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tls.yml up --build
+# once, to trust Caddy's local CA:
+docker compose -f docker-compose.yml -f docker-compose.tls.yml exec caddy caddy trust
+```
+
+IdP moves to `https://localhost:3443` and the demo app to
+`https://localhost:8443`; neither container publishes a port of its own any
+more. The issuer becomes HTTPS, so session and CSRF cookies gain `Secure`.
+
+`KEYSTONE_TRUST_PROXY=1` (set by the overlay) tells the IdP to read the scheme
+and client address from `X-Forwarded-*`. Only set it when something really is
+in front: otherwise a client can spoof its own address and hand itself a fresh
+login-throttle bucket per request.
 
 ## Run without Docker
 
@@ -175,15 +239,19 @@ After a successful login the demo app shows **Log out**. That clears the RP sess
 
 ```
 idp/                 OIDC provider (express + oidc-provider)
+idp/bin/             User-management CLI
 demo-app/            Relying party (express + openid-client)
 scripts/             curl OIDC walkthrough, login-throttle check
-docker-compose.yml   IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
+docker-compose.yml       IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
+docker-compose.tls.yml   Optional Caddy TLS overlay (3443 / 8443)
+Caddyfile                Reverse proxy config for that overlay
 ```
 
 ## Roadmap
 
 - SAML 2.0 IdP (later)
-- Durable user store beyond a JSON file
+- Multi-factor authentication (TOTP)
+- Shared throttle store so counters hold across instances
 - Extra first-party apps besides the demo RP
 
 ## Security posture
@@ -199,11 +267,14 @@ What v1 does and does not defend against, so the gaps are on the record:
 | Placeholder credentials | Refused at boot -- including a `password_hash` a user file supplies for a denylisted password |
 | Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
 | Container | Runs as the unprivileged `node` user, dependencies installed from a lockfile with `--ignore-scripts` |
+| Provider state | SQLite on the data volume at mode 0600; survives a restart |
+| Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1` |
 
-Not covered in v1: TLS termination, multi-factor authentication, account
-lockout notification, a durable session or throttle store (counters are
-per-process, so a multi-instance deployment needs a shared one), and any
-password policy beyond the placeholder denylist.
+Not covered in v1: multi-factor authentication, account lockout notification,
+a shared throttle store (counters are per-process, so a multi-instance
+deployment needs one), password policy beyond a length floor and the
+placeholder denylist, and automatic certificate management for a real domain
+(the HTTPS profile uses Caddy's local CA).
 
 ## Security CI
 

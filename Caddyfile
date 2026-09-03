@@ -1,0 +1,16 @@
+# TLS terminator for the optional HTTPS profile.
+#
+# Caddy issues a certificate from its own local CA. Trust that CA once with
+# `docker compose ... exec caddy caddy trust`, or import the root it prints,
+# otherwise browsers and curl reject the cert.
+{
+	auto_https disable_redirects
+}
+
+https://localhost:3443 {
+	reverse_proxy idp:3000
+}
+
+https://localhost:8443 {
+	reverse_proxy demo-app:8080
+}

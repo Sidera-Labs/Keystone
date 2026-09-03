@@ -44,3 +44,13 @@ export function assertClientSecret(secret, { dev = isDevProfile() } = {}) {
     );
   }
 }
+
+/**
+ * Whether to believe X-Forwarded-* headers. Off by default: trusting them
+ * without a proxy in front lets a client spoof its own address, which would
+ * hand it a fresh login-throttle bucket per request.
+ */
+export function trustsProxy() {
+  const v = String(process.env.KEYSTONE_TRUST_PROXY || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes';
+}
