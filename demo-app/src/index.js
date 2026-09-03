@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import express from 'express';
 import * as client from 'openid-client';
 import { allowInsecureHttpIssuer } from './loopback-http.js';
+import { applyChannelOrigins } from './idp-url.js';
 
 function isDevProfile() {
   const v = String(process.env.KEYSTONE_DEV || '').trim().toLowerCase();
@@ -37,11 +38,24 @@ const clientId = process.env.CLIENT_ID || 'keystone-demo';
 const clientSecret = process.env.CLIENT_SECRET || '';
 const redirectUri = process.env.REDIRECT_URI || 'http://localhost:8080/callback';
 const postLogoutUri = process.env.POST_LOGOUT_URI || 'http://localhost:8080/';
+// Where this process reaches the IdP, when that differs from the public issuer
+// the browser uses (compose puts the IdP on the internal network).
+const internalIssuer = process.env.IDP_INTERNAL_URL ? new URL(process.env.IDP_INTERNAL_URL) : null;
 
+const PENDING_TTL_MS = 10 * 60 * 1000;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const pending = new Map();
 const sessions = new Map();
 const COOKIE = 'ks_sid';
 let config;
+
+/** Both maps are per-process and unbounded without this. */
+function sweep(map, ttlMs) {
+  const cutoff = Date.now() - ttlMs;
+  for (const [key, value] of map) {
+    if (value.createdAt <= cutoff) map.delete(key);
+  }
+}
 
 function layout(title, body) {
   return `<!DOCTYPE html>
@@ -84,12 +98,43 @@ function clearSessionCookie(res) {
 }
 
 async function getConfig() {
-  if (!config) {
+  if (config) return config;
+
+  if (!internalIssuer) {
     const opts = {};
     if (allowInsecureHttpIssuer(issuer)) {
       opts.execute = [client.allowInsecureRequests];
     }
     config = await client.discovery(issuer, clientId, clientSecret, undefined, opts);
+    return config;
+  }
+
+  // Discovery over the internal address. The document still advertises the
+  // public issuer, so token validation is unchanged; only the endpoints this
+  // process calls itself are repointed.
+  // The container-network hop is plain HTTP, which is only acceptable on a
+  // labelled dev profile.
+  const insecureInternal = allowInsecureHttpIssuer(internalIssuer, { allowPrivateHttp: isDevProfile() });
+  const wellKnown = new URL('/.well-known/openid-configuration', internalIssuer);
+  const response = await fetch(wellKnown);
+  if (!response.ok) {
+    throw new Error(`Discovery failed at ${wellKnown.href}: HTTP ${response.status}`);
+  }
+  const metadata = await response.json();
+  if (metadata.issuer !== issuer.href.replace(/\/$/, '') && metadata.issuer !== issuer.href) {
+    throw new Error(`Issuer mismatch: discovery says ${metadata.issuer}, expected ${issuer.href}`);
+  }
+
+  config = new client.Configuration(
+    applyChannelOrigins(metadata, { publicOrigin: issuer, internalOrigin: internalIssuer }),
+    clientId,
+    clientSecret,
+    // The IdP registers the demo client as client_secret_basic; the default
+    // for a hand-built Configuration is client_secret_post.
+    client.ClientSecretBasic(clientSecret),
+  );
+  if (insecureInternal) {
+    client.allowInsecureRequests(config);
   }
   return config;
 }
@@ -132,7 +177,8 @@ app.get('/login', async (_req, res, next) => {
     const codeChallenge = await client.calculatePKCECodeChallenge(codeVerifier);
     const state = client.randomState();
     const nonce = client.randomNonce();
-    pending.set(state, { codeVerifier, nonce });
+    sweep(pending, PENDING_TTL_MS);
+    pending.set(state, { codeVerifier, nonce, createdAt: Date.now() });
 
     const redirectTo = client.buildAuthorizationUrl(oidcConfig, {
       redirect_uri: redirectUri,
@@ -169,7 +215,8 @@ app.get('/callback', async (req, res, next) => {
     const claims = tokens.claims();
     const userinfo = await client.fetchUserInfo(oidcConfig, tokens.access_token, claims.sub);
     const sid = randomBytes(32).toString('base64url');
-    sessions.set(sid, { claims, userinfo });
+    sweep(sessions, SESSION_TTL_MS);
+    sessions.set(sid, { claims, userinfo, createdAt: Date.now() });
     setSessionCookie(res, sid);
     res.redirect(303, '/');
   } catch (err) {
@@ -188,10 +235,11 @@ app.get('/logout', (req, res) => {
 });
 
 function escapeHtml(value) {
-  return String(value)
+  return String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;');
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
 }
 
 app.use((err, _req, res, _next) => {

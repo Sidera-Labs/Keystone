@@ -12,8 +12,14 @@ test('HTTPS does not need the insecure flag', () => {
   assert.equal(allowInsecureHttpIssuer('https://idp.example'), false);
 });
 
-test('non-loopback HTTP is refused', () => {
+test('non-loopback HTTP is refused by default', () => {
   assert.throws(() => allowInsecureHttpIssuer('http://example.com'), /loopback/);
+  assert.throws(() => allowInsecureHttpIssuer('http://idp:3000'), /loopback/);
+});
+
+test('the container-network hop is allowed only when explicitly labelled', () => {
+  assert.equal(allowInsecureHttpIssuer('http://idp:3000', { allowPrivateHttp: true }), true);
+  assert.equal(allowInsecureHttpIssuer('https://idp:3000', { allowPrivateHttp: true }), false);
 });
 
 test('loopback hostnames', () => {
