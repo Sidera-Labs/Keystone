@@ -6,3 +6,5 @@ demo-app/data/
 *.log
 .DS_Store
 npm-debug.log*
+idp-rs/target/
+**/target/
