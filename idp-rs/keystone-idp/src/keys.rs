@@ -1,15 +1,261 @@
-//! Signing JWKS and cookie keys.
+//! Signing JWKS and cookie keys — parity with JS `idp/src/keys.js`.
 //!
-//! Persistence and generation land in a follow-on issue. This module only
-//! defines the boundary so the strangler layout stays stable.
+//! Load-or-create under `DATA_DIR` with mode `0o600`. Key material must not ride
+//! on HTTP `Config` / axum `State` (assert/load then keep off Clone+Debug request state).
 
-#![allow(dead_code)]
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
-/// Placeholder for JWKS load/create (not implemented in scaffold).
-pub struct SigningKeys;
+use josekit::jwk::Jwk;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-impl SigningKeys {
-    pub fn stub() -> Self {
-        Self
+const STABLE_KID: &str = "keystone-v1";
+const RSA_BITS: u32 = 2048;
+
+/// Error loading or persisting key material.
+#[derive(Debug)]
+pub struct KeysError(String);
+
+impl KeysError {
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for KeysError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeysError {}
+
+impl From<std::io::Error> for KeysError {
+    fn from(err: std::io::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for KeysError {
+    fn from(err: serde_json::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<josekit::JoseError> for KeysError {
+    fn from(err: josekit::JoseError) -> Self {
+        Self(err.to_string())
+    }
+}
+
+/// Durable signing JWKS document (`{ keys: [...] }`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JwksDocument {
+    pub keys: Vec<Value>,
+}
+
+impl JwksDocument {
+    pub fn signing_kid(&self) -> Option<&str> {
+        self.keys.first().and_then(|k| k.get("kid")).and_then(|v| v.as_str())
+    }
+}
+
+/// Loaded key material for the IdP process. Not for axum `State`.
+///
+/// `Debug` redacts private material.
+pub struct KeyMaterial {
+    pub jwks: JwksDocument,
+    pub cookie_keys: Vec<String>,
+    pub jwks_path: PathBuf,
+    pub cookie_keys_path: PathBuf,
+}
+
+impl std::fmt::Debug for KeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyMaterial")
+            .field("jwks_path", &self.jwks_path)
+            .field("cookie_keys_path", &self.cookie_keys_path)
+            .field("signing_kid", &self.jwks.signing_kid())
+            .field("cookie_key_count", &self.cookie_keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Resolve data directory (`DATA_DIR` or `./data`) — compose uses `/data`.
+pub fn data_dir() -> PathBuf {
+    std::env::var("DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data"))
+}
+
+/// Load JWKS + cookie keys for a data directory (tests + boot).
+pub fn load_key_material(data_dir: &Path) -> Result<KeyMaterial, KeysError> {
+    fs::create_dir_all(data_dir)?;
+    let jwks_path = data_dir.join("jwks.json");
+    let cookie_keys_path = data_dir.join("cookie-keys.txt");
+    let jwks = load_or_create_signing_jwks(&jwks_path)?;
+    let cookie_keys = load_or_create_cookie_keys(&cookie_keys_path)?;
+    Ok(KeyMaterial {
+        jwks,
+        cookie_keys,
+        jwks_path,
+        cookie_keys_path,
+    })
+}
+
+/// Load-or-create RS256 JWKS (`jwks.json`), stable `kid` = `keystone-v1`.
+pub fn load_or_create_signing_jwks(file_path: &Path) -> Result<JwksDocument, KeysError> {
+    if let Ok(raw) = fs::read_to_string(file_path) {
+        if let Ok(parsed) = serde_json::from_str::<JwksDocument>(&raw) {
+            if !parsed.keys.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    let mut jwk = Jwk::generate_rsa_key(RSA_BITS)?;
+    jwk.set_key_use("sig");
+    jwk.set_algorithm("RS256");
+    jwk.set_key_id(STABLE_KID);
+
+    let jwk_value = serde_json::to_value(&jwk)?;
+    let jwks = JwksDocument {
+        keys: vec![jwk_value],
+    };
+
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_private_file(file_path, &format!("{}\n", serde_json::to_string_pretty(&jwks)?))?;
+    Ok(jwks)
+}
+
+/// Load-or-create cookie keys (`cookie-keys.txt`), or `COOKIE_KEYS` env (comma-separated).
+pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysError> {
+    if let Ok(from_env) = std::env::var("COOKIE_KEYS") {
+        let keys: Vec<String> = from_env
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return Err(KeysError(
+                "COOKIE_KEYS was set but empty".into(),
+            ));
+        }
+        return Ok(keys);
+    }
+
+    if let Ok(raw) = fs::read_to_string(file_path) {
+        let keys: Vec<String> = raw
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if !keys.is_empty() {
+            return Ok(keys);
+        }
+    }
+
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let keys = vec![hex_encode(&bytes)];
+
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_private_file(file_path, &format!("{}\n", keys.join(",")))?;
+    Ok(keys)
+}
+
+fn write_private_file(path: &Path, contents: &str) -> Result<(), KeysError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    let mut perms = file.metadata()?.permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn second_load_reuses_same_signing_kid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwks.json");
+        let first = load_or_create_signing_jwks(&path).unwrap();
+        let second = load_or_create_signing_jwks(&path).unwrap();
+        assert_eq!(first.signing_kid(), Some(STABLE_KID));
+        assert_eq!(first, second);
+        assert_eq!(first.keys[0]["alg"], "RS256");
+        assert_eq!(first.keys[0]["use"], "sig");
+        assert!(first.keys[0].get("n").is_some());
+        assert!(first.keys[0].get("d").is_some(), "private key persisted for signing");
+    }
+
+    #[test]
+    fn jwks_file_mode_is_restrictive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwks.json");
+        load_or_create_signing_jwks(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "jwks.json mode={mode:#o}");
+    }
+
+    #[test]
+    fn cookie_keys_persist_and_mode_600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookie-keys.txt");
+        // Ensure env override does not leak into this test.
+        let first = {
+            // SAFETY: test-only, single-threaded test process for this case.
+            std::env::remove_var("COOKIE_KEYS");
+            load_or_create_cookie_keys(&path).unwrap()
+        };
+        let second = load_or_create_cookie_keys(&path).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].len(), 64);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn cookie_keys_env_override() {
+        std::env::set_var("COOKIE_KEYS", "aaa, bbb");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookie-keys.txt");
+        let keys = load_or_create_cookie_keys(&path).unwrap();
+        std::env::remove_var("COOKIE_KEYS");
+        assert_eq!(keys, vec!["aaa".to_string(), "bbb".to_string()]);
+        assert!(!path.exists(), "env override must not write the file");
+    }
+
+    #[test]
+    fn key_material_debug_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::remove_var("COOKIE_KEYS");
+        let keys = load_key_material(dir.path()).unwrap();
+        let debug = format!("{keys:?}");
+        assert!(!debug.contains("\"d\""), "private JWK must not appear in Debug");
+        assert!(!debug.contains(&keys.cookie_keys[0]));
+        assert!(debug.contains("keystone-v1"));
     }
 }

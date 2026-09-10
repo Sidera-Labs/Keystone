@@ -3,6 +3,7 @@ node_modules/
 data/
 idp/data/
 demo-app/data/
+idp-rs/data/
 *.log
 .DS_Store
 npm-debug.log*

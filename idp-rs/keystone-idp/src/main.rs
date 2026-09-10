@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
+use keystone_idp::keys::{data_dir, load_key_material};
 use keystone_idp::{app, Config};
 use tracing_subscriber::EnvFilter;
 
@@ -17,7 +18,20 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = run(config) {
+    let keys = match load_key_material(&data_dir()) {
+        Ok(keys) => keys,
+        Err(err) => {
+            eprintln!("keystone-idp key load failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    tracing::info!(
+        kid = keys.jwks.signing_kid().unwrap_or("unknown"),
+        jwks_path = %keys.jwks_path.display(),
+        "signing JWKS ready (key material kept off HTTP state)"
+    );
+
+    if let Err(err) = run(config, keys) {
         eprintln!("keystone-idp error: {err}");
         return ExitCode::from(1);
     }
@@ -25,9 +39,12 @@ fn main() -> ExitCode {
 }
 
 #[tokio::main]
-async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(
+    config: Config,
+    // Held for process lifetime; not passed into axum State.
+    _keys: keystone_idp::keys::KeyMaterial,
+) -> Result<(), Box<dyn std::error::Error>> {
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
-    // Bind only after boot gates pass — no listening socket on bad secrets.
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     tracing::info!(

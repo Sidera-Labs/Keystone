@@ -20,12 +20,13 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# --- Follow-on deps (not wired yet; listed so Slate can review early) ---
-# argon2         — password hashing (never store plaintext)
-# jsonwebtoken   — JWT verify/sign via audited crypto (no DIY JWT)
-# ring / rustls  — TLS and primitives when we terminate TLS in-process
-# thiserror      — typed errors across oidc/security
+# Crypto (Slate lock): IdP signing via josekit — no DIY JWT
+josekit = "0.10"
+rand = "0.8"
+
+# Follow-ons (not wired yet): argon2 (passwords), rustls (TLS)
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+tempfile = "3"
