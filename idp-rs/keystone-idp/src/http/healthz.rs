@@ -45,8 +45,6 @@ mod tests {
             port: 3000,
             issuer: "http://localhost:3000".into(),
             dev: true,
-            demo_password: "correct-horse-lab-only".into(),
-            demo_client_secret: "ci-test-client-secret".into(),
         };
         let app = crate::http::app(config);
         let response = app
