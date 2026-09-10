@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use keystone_idp::keys::{data_dir, load_key_material};
+use keystone_idp::users::{load_users, users_file_path};
 use keystone_idp::{app, Config};
 use tracing_subscriber::EnvFilter;
 
@@ -31,7 +32,23 @@ fn main() -> ExitCode {
         "signing JWKS ready (key material kept off HTTP state)"
     );
 
-    if let Err(err) = run(config, keys) {
+    // Re-read demo password only for user load, then drop — never put on Config/State.
+    let demo_password = std::env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
+    let users_path = users_file_path();
+    let users = match load_users(&users_path, &demo_password) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("keystone-idp users load failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(demo_password);
+    tracing::info!(
+        path = %users.source_path.display(),
+        "local users loaded (hashes only; off HTTP state)"
+    );
+
+    if let Err(err) = run(config, keys, users) {
         eprintln!("keystone-idp error: {err}");
         return ExitCode::from(1);
     }
@@ -41,8 +58,8 @@ fn main() -> ExitCode {
 #[tokio::main]
 async fn run(
     config: Config,
-    // Held for process lifetime; not passed into axum State.
     _keys: keystone_idp::keys::KeyMaterial,
+    _users: keystone_idp::users::UserStore,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;

@@ -24,6 +24,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 josekit = "0.10"
 rand = "0.8"
 
+# Password verify — bcrypt for JS users.json parity (argon2 later for new hashes)
+bcrypt = "0.16"
+
 # Follow-ons (not wired yet): argon2 (passwords), rustls (TLS)
 
 [dev-dependencies]
