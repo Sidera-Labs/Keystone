@@ -1,0 +1,16 @@
+# Proposed rust-idp job for .github/workflows/test.yml (Tess).
+# Token for this PR lacked workflow-file write scope — please paste into test.yml.
+#
+#   rust-idp:
+#     runs-on: ubuntu-latest
+#     defaults:
+#       run:
+#         working-directory: idp-rs
+#     steps:
+#       - uses: actions/checkout@v4
+#       - uses: dtolnay/rust-toolchain@stable
+#       - name: Cargo test
+#         run: cargo test -p keystone-idp
+#         env:
+#           KEYSTONE_DEV: "1"
+#           ISSUER: http://localhost:3000
