@@ -84,3 +84,21 @@ jobs:
         run: |
           [ -f /tmp/idp.pid ] && kill "$(cat /tmp/idp.pid)" || true
           echo "--- IdP log ---"; cat /tmp/idp.log || true
+
+  rust-idp:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: idp-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo test
+        run: cargo test -p keystone-idp
+        env:
+          KEYSTONE_DEV: "1"
+          ISSUER: http://localhost:3000
+          KEYSTONE_DEMO_PASSWORD: correct-horse-lab-only
+          DEMO_CLIENT_SECRET: ci-test-client-secret
+      - name: Negative boot gates
+        run: ./scripts/negative-boot.sh

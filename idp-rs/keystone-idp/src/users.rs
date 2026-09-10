@@ -1,0 +1,277 @@
+//! Local users store — parity with JS `idp/src/users.js`.
+//!
+//! Loads JSON users, overlays demo bcrypt hash when `password_hash` absent.
+//! Password plaintext is never stored on HTTP `Config` / axum `State`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::security::{assert_demo_password, is_denied_password, SecurityError};
+
+/// Error loading or verifying users.
+#[derive(Debug)]
+pub struct UsersError(String);
+
+impl UsersError {
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for UsersError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsersError {}
+
+impl From<std::io::Error> for UsersError {
+    fn from(err: std::io::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for UsersError {
+    fn from(err: serde_json::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<SecurityError> for UsersError {
+    fn from(err: SecurityError) -> Self {
+        Self(err.message().to_string())
+    }
+}
+
+impl From<bcrypt::BcryptError> for UsersError {
+    fn from(err: bcrypt::BcryptError) -> Self {
+        Self(err.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UserRecord {
+    id: String,
+    username: String,
+    email: Option<String>,
+    name: Option<String>,
+    email_verified: Option<bool>,
+    password_hash: Option<String>,
+}
+
+/// In-memory user after load (hash only — no plaintext password).
+#[derive(Clone)]
+pub struct User {
+    pub id: String,
+    pub username: String,
+    pub email: Option<String>,
+    pub name: String,
+    pub email_verified: bool,
+    password_hash: String,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("name", &self.name)
+            .field("email_verified", &self.email_verified)
+            .field("password_hash", &"[redacted]")
+            .finish()
+    }
+}
+
+/// OIDC-ish claims for a user (`sub`, `name`, `preferred_username`, `email`, `email_verified`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UserClaims {
+    pub sub: String,
+    pub name: String,
+    pub preferred_username: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub email_verified: bool,
+}
+
+impl User {
+    pub fn claims(&self) -> UserClaims {
+        UserClaims {
+            sub: self.id.clone(),
+            name: self.name.clone(),
+            preferred_username: self.username.clone(),
+            email: self.email.clone(),
+            email_verified: self.email_verified,
+        }
+    }
+}
+
+/// Loaded user directory. Not for axum `State` until a later slice needs it without secrets.
+#[derive(Clone)]
+pub struct UserStore {
+    users: Vec<User>,
+    pub source_path: PathBuf,
+}
+
+impl std::fmt::Debug for UserStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserStore")
+            .field("source_path", &self.source_path)
+            .field("user_count", &self.users.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Default users file path (`USERS_FILE` or `config/users.json`).
+pub fn users_file_path() -> PathBuf {
+    std::env::var("USERS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("config/users.json"))
+}
+
+/// Load users from JSON. Fails if file missing/empty or records lack id/username.
+///
+/// `demo_password` must already pass [`assert_demo_password`] (also checked here).
+/// Overlay bcrypt hash (cost 10) when a record has no `password_hash`.
+pub fn load_users(file_path: &Path, demo_password: &str) -> Result<UserStore, UsersError> {
+    assert_demo_password(demo_password)?;
+
+    let raw = fs::read_to_string(file_path).map_err(|err| {
+        UsersError(format!(
+            "No local users found in {}: {err}",
+            file_path.display()
+        ))
+    })?;
+    let records: Vec<UserRecord> = serde_json::from_str(&raw)?;
+    if records.is_empty() {
+        return Err(UsersError(format!(
+            "No local users found in {}",
+            file_path.display()
+        )));
+    }
+
+    let demo_hash = bcrypt::hash(demo_password, 10)?;
+    let mut users = Vec::with_capacity(records.len());
+    for record in records {
+        if record.id.is_empty() || record.username.is_empty() {
+            return Err(UsersError(
+                "Each user needs id and username".into(),
+            ));
+        }
+        let name = record
+            .name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| record.username.clone());
+        let password_hash = record
+            .password_hash
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| demo_hash.clone());
+        users.push(User {
+            id: record.id,
+            username: record.username,
+            email: record.email,
+            name,
+            email_verified: record.email_verified.unwrap_or(false),
+            password_hash,
+        });
+    }
+
+    Ok(UserStore {
+        users,
+        source_path: file_path.to_path_buf(),
+    })
+}
+
+impl UserStore {
+    pub fn find_by_id(&self, id: &str) -> Option<&User> {
+        self.users.iter().find(|u| u.id == id)
+    }
+
+    pub fn find_by_username(&self, username: &str) -> Option<&User> {
+        self.users.iter().find(|u| u.username == username)
+    }
+
+    /// Verify username/password. Denylisted passwords always fail (JS parity).
+    pub fn verify_user(&self, username: &str, password: &str) -> Option<&User> {
+        if is_denied_password(password) {
+            return None;
+        }
+        let user = self.find_by_username(username)?;
+        match bcrypt::verify(password, &user.password_hash) {
+            Ok(true) => Some(user),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_users(dir: &Path, json: &str) -> PathBuf {
+        let path = dir.join("users.json");
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(json.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn good_password_verifies_wrong_and_denylist_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_users(
+            dir.path(),
+            r#"[{"id":"u1","username":"alice","email":"a@x","name":"Alice","email_verified":true}]"#,
+        );
+        let store = load_users(&path, "correct-horse-lab-only").unwrap();
+        let ok = store.verify_user("alice", "correct-horse-lab-only").unwrap();
+        assert_eq!(ok.id, "u1");
+        assert_eq!(
+            ok.claims(),
+            UserClaims {
+                sub: "u1".into(),
+                name: "Alice".into(),
+                preferred_username: "alice".into(),
+                email: Some("a@x".into()),
+                email_verified: true,
+            }
+        );
+        assert!(store.verify_user("alice", "wrong-password").is_none());
+        assert!(store.verify_user("alice", "changeme").is_none());
+        assert!(store.verify_user("missing", "correct-horse-lab-only").is_none());
+    }
+
+    #[test]
+    fn missing_or_empty_users_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.json");
+        assert!(load_users(&missing, "correct-horse-lab-only").is_err());
+
+        let empty = write_users(dir.path(), "[]");
+        assert!(load_users(&empty, "correct-horse-lab-only").is_err());
+    }
+
+    #[test]
+    fn requires_id_and_username() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_users(dir.path(), r#"[{"id":"","username":"x"}]"#);
+        assert!(load_users(&path, "correct-horse-lab-only").is_err());
+    }
+
+    #[test]
+    fn debug_redacts_password_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_users(
+            dir.path(),
+            r#"[{"id":"u1","username":"alice"}]"#,
+        );
+        let store = load_users(&path, "correct-horse-lab-only").unwrap();
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("$2"), "bcrypt hash must not appear in Debug");
+        let user_debug = format!("{:?}", store.find_by_id("u1").unwrap());
+        assert!(user_debug.contains("[redacted]"));
+    }
+}

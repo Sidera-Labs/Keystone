@@ -1,0 +1,35 @@
+[package]
+name = "keystone-idp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Keystone IdP (Rust strangler). JS idp/ remains the compose default until cutover."
+
+[dependencies]
+# HTTP — well-maintained Tokio stack; prefer over rolling a raw hyper server.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["trace"] }
+
+# Config / JSON
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Observability (no secrets in logs — callers must scrub)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Crypto (Slate lock): IdP signing via josekit — no DIY JWT
+josekit = "0.10"
+rand = "0.8"
+
+# Password verify — bcrypt for JS users.json parity (argon2 later for new hashes)
+bcrypt = "0.16"
+
+# Follow-ons (not wired yet): argon2 (passwords), rustls (TLS)
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
