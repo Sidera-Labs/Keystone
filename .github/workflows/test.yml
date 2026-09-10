@@ -45,3 +45,7 @@ jobs:
         env:
           KEYSTONE_DEV: "1"
           ISSUER: http://localhost:3000
+          KEYSTONE_DEMO_PASSWORD: correct-horse-lab-only
+          DEMO_CLIENT_SECRET: ci-test-client-secret
+      - name: Negative boot gates
+        run: ./scripts/negative-boot.sh
