@@ -1,7 +1,4 @@
 //! Keystone IdP — Rust strangler crate.
-//!
-//! Module boundaries mirror the JS `idp/` surface so slices can move one at a time.
-//! Out of scope for the scaffold: OIDC endpoints, login UI, user verify, key persistence.
 
 pub mod config;
 pub mod http;

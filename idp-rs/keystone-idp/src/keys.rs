@@ -172,6 +172,22 @@ pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysE
     Ok(keys)
 }
 
+
+/// Public JWKS document (strips private RSA fields) for `GET /jwks`.
+pub fn public_jwks_document(jwks: &JwksDocument) -> Result<serde_json::Value, KeysError> {
+    let mut keys = Vec::with_capacity(jwks.keys.len());
+    for key in &jwks.keys {
+        let mut map = key.as_object().cloned().ok_or_else(|| {
+            KeysError("JWKS key is not an object".into())
+        })?;
+        for private in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+            map.remove(private);
+        }
+        keys.push(serde_json::Value::Object(map));
+    }
+    Ok(serde_json::json!({ "keys": keys }))
+}
+
 fn write_private_file(path: &Path, contents: &str) -> Result<(), KeysError> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -195,6 +211,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn second_load_reuses_same_signing_kid() {
@@ -221,11 +240,10 @@ mod tests {
 
     #[test]
     fn cookie_keys_persist_and_mode_600() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookie-keys.txt");
-        // Ensure env override does not leak into this test.
         let first = {
-            // SAFETY: test-only, single-threaded test process for this case.
             std::env::remove_var("COOKIE_KEYS");
             load_or_create_cookie_keys(&path).unwrap()
         };
@@ -239,6 +257,7 @@ mod tests {
 
     #[test]
     fn cookie_keys_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("COOKIE_KEYS", "aaa, bbb");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cookie-keys.txt");
@@ -250,6 +269,7 @@ mod tests {
 
     #[test]
     fn key_material_debug_redacts_secrets() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::env::remove_var("COOKIE_KEYS");
         let keys = load_key_material(dir.path()).unwrap();

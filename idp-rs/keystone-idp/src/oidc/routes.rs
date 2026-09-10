@@ -1,0 +1,112 @@
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use super::discovery::{jwks, openid_configuration};
+use super::interaction::{get_interaction, post_login};
+use super::state::{
+    expires_in, AppState, Interaction, TTL_INTERACTION,
+};
+use super::token::token;
+
+pub fn oidc_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(openid_configuration),
+        )
+        .route("/jwks", get(jwks))
+        .route("/auth", get(authorize))
+        .route("/token", post(token))
+        .route("/me", get(userinfo))
+        .route("/interaction/{uid}", get(get_interaction))
+        .route("/interaction/{uid}/login", post(post_login))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthQuery {
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub response_type: String,
+    pub scope: Option<String>,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+}
+
+async fn authorize(State(state): State<AppState>, Query(q): Query<AuthQuery>) -> Response {
+    if q.response_type != "code" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"unsupported_response_type"})),
+        )
+            .into_response();
+    }
+    if q.client_id != state.client.client_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_client"})),
+        )
+            .into_response();
+    }
+    if q.redirect_uri != state.client.redirect_uri {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_request","error_description":"redirect_uri mismatch"})),
+        )
+            .into_response();
+    }
+    let scope = q.scope.unwrap_or_else(|| "openid profile email".into());
+    let uid = Uuid::new_v4().to_string();
+    state.put_interaction(Interaction {
+        uid: uid.clone(),
+        client_id: q.client_id,
+        redirect_uri: q.redirect_uri,
+        scope,
+        state: q.state,
+        nonce: q.nonce,
+        expires_at: expires_in(TTL_INTERACTION),
+    });
+    Redirect::to(&format!("/interaction/{uid}")).into_response()
+}
+
+async fn userinfo(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid_token"})),
+        )
+            .into_response();
+    };
+    let Some(record) = state.get_access_token(&token) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid_token"})),
+        )
+            .into_response();
+    };
+    let Some(user) = state.users.find_by_id(&record.account_id) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid_token"})),
+        )
+            .into_response();
+    };
+    Json(user.claims()).into_response()
+}
+
+fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .map(|s| s.to_string())
+}

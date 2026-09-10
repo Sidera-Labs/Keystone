@@ -8,7 +8,7 @@ description = "Keystone IdP (Rust strangler). JS idp/ remains the compose defaul
 
 [dependencies]
 # HTTP — well-maintained Tokio stack; prefer over rolling a raw hyper server.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tower-http = { version = "0.6", features = ["trace"] }
 
@@ -26,6 +26,9 @@ rand = "0.8"
 
 # Password verify — bcrypt for JS users.json parity (argon2 later for new hashes)
 bcrypt = "0.16"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+subtle = "2"
 
 # Follow-ons (not wired yet): argon2 (passwords), rustls (TLS)
 
