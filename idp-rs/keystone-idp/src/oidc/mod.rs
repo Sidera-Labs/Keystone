@@ -194,4 +194,69 @@ mod parity_tests {
         assert_eq!(payload.subject(), Some("usr_michael"));
         assert_eq!(payload.issuer(), Some("http://127.0.0.1:3000"));
     }
+
+    #[tokio::test]
+    async fn concurrent_login_mints_only_one_code() {
+        let state = test_state();
+        let app = crate::http::app(state.clone());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/auth?client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid&state=a%20b%26c")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let loc = res.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+        let uid = loc.trim_start_matches("/interaction/").to_string();
+
+        let s1 = state.clone();
+        let s2 = state.clone();
+        let u1 = uid.clone();
+        let u2 = uid.clone();
+        let (r1, r2) = tokio::join!(
+            async move {
+                crate::http::app(s1)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/interaction/{u1}/login"))
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from("username=michael&password=correct-horse-lab-only"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            },
+            async move {
+                crate::http::app(s2)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/interaction/{u2}/login"))
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from("username=michael&password=correct-horse-lab-only"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        );
+        let ok = [r1.status(), r2.status()]
+            .into_iter()
+            .filter(|s| *s == StatusCode::SEE_OTHER)
+            .count();
+        let bad = [r1.status(), r2.status()]
+            .into_iter()
+            .filter(|s| *s == StatusCode::BAD_REQUEST)
+            .count();
+        assert_eq!(ok, 1, "exactly one login should mint a code");
+        assert_eq!(bad, 1, "the other must see consumed interaction");
+
+        let winner = if r1.status() == StatusCode::SEE_OTHER { &r1 } else { &r2 };
+        let callback = winner.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+        assert!(callback.contains("state=a%20b%26c"), "state must be URL-encoded: {callback}");
+    }
 }
