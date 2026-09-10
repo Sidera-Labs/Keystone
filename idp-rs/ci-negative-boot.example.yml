@@ -1,0 +1,6 @@
+# Add under rust-idp steps in .github/workflows/test.yml (Tess) if not already present:
+#       - name: Negative boot gates
+#         run: ./scripts/negative-boot.sh
+# And extend Cargo test env with:
+#           KEYSTONE_DEMO_PASSWORD: correct-horse-lab-only
+#           DEMO_CLIENT_SECRET: ci-test-client-secret
