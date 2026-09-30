@@ -2,8 +2,10 @@ name: test
 on:
   push:
   pull_request:
+
 jobs:
-  test:
+  unit:
+    name: unit (${{ matrix.dir }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -14,9 +16,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: ${{ matrix.dir }}/package-lock.json
       - name: Install
         working-directory: ${{ matrix.dir }}
-        run: npm install
+        run: npm ci
       - name: Test
         working-directory: ${{ matrix.dir }}
         env:
@@ -31,6 +35,55 @@ jobs:
             exit 1
           fi
           node --test "${tests[@]}"
+
+  integration:
+    name: integration (real OIDC flow)
+    runs-on: ubuntu-latest
+    env:
+      KEYSTONE_DEMO_PASSWORD: test-password-ok
+      DEMO_CLIENT_SECRET: ci-test-client-secret
+      ISSUER: http://127.0.0.1:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: idp/package-lock.json
+      - name: Install IdP
+        working-directory: idp
+        run: npm ci
+
+      - name: Start IdP
+        working-directory: idp
+        run: |
+          node src/index.js > /tmp/idp.log 2>&1 &
+          echo $! > /tmp/idp.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/healthz > /dev/null; then
+              echo "IdP up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "IdP did not become healthy" >&2; cat /tmp/idp.log >&2; exit 1
+
+      # Drives discovery, the authorization-code flow with a CSRF-protected
+      # login, token exchange and UserInfo against a real running IdP.
+      - name: OIDC authorization-code walkthrough
+        run: bash scripts/oidc-walkthrough.sh
+
+      - name: Login throttle locks out a brute-force run
+        run: bash scripts/check-throttle.sh
+
+      # Manages its own IdP on a spare port, so it does not disturb the one above.
+      - name: A signed-in session survives an IdP restart
+        run: bash scripts/check-persistence.sh
+
+      - name: Stop IdP
+        if: always()
+        run: |
+          [ -f /tmp/idp.pid ] && kill "$(cat /tmp/idp.pid)" || true
+          echo "--- IdP log ---"; cat /tmp/idp.log || true
 
   rust-idp:
     runs-on: ubuntu-latest

@@ -1,12 +1,14 @@
 import { findUserById } from './users.js';
 
-export function createProvider({ oidc, issuer, jwks, cookieKeys, clientSecret }) {
+export function createProvider({ oidc, issuer, jwks, cookieKeys, clientSecret, adapter }) {
   const clientId = process.env.DEMO_CLIENT_ID || 'keystone-demo';
   const secret = clientSecret || process.env.DEMO_CLIENT_SECRET;
   const redirectUri = process.env.DEMO_REDIRECT_URI || 'http://localhost:8080/callback';
   const postLogout = process.env.DEMO_POST_LOGOUT_URI || 'http://localhost:8080/';
+  const secure = String(issuer).startsWith('https:');
 
   return new oidc.Provider(issuer, {
+    adapter,
     clients: [
       {
         client_id: clientId,
@@ -22,8 +24,10 @@ export function createProvider({ oidc, issuer, jwks, cookieKeys, clientSecret })
     ],
     cookies: {
       keys: cookieKeys,
-      short: { httpOnly: true, sameSite: 'lax', signed: true },
-      long: { httpOnly: true, sameSite: 'lax', signed: true },
+      // Secure only under HTTPS: a browser drops a Secure cookie on plain
+      // HTTP, which would break the loopback profile.
+      short: { httpOnly: true, sameSite: 'lax', signed: true, secure },
+      long: { httpOnly: true, sameSite: 'lax', signed: true, secure },
     },
     jwks,
     claims: {

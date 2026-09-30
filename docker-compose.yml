@@ -6,6 +6,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
+      # Public identity: what the browser uses and what tokens are signed with.
       ISSUER: http://localhost:3000
       DEMO_CLIENT_ID: keystone-demo
       DEMO_CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
@@ -17,8 +18,12 @@ services:
       DATA_DIR: /data
     volumes:
       - keystone-data:/data
-    extra_hosts:
-      - "localhost:host-gateway"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   demo-app:
     build: ./demo-app
@@ -27,16 +32,26 @@ services:
     environment:
       NODE_ENV: production
       PORT: 8080
+      # Same public issuer the browser sees, so ID tokens validate...
       ISSUER: http://localhost:3000
+      # ...but this container reaches the IdP over the compose network. Without
+      # the split it would have to chase the host's loopback-published port,
+      # which a container cannot do on Linux.
+      IDP_INTERNAL_URL: http://idp:3000
       CLIENT_ID: keystone-demo
       CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
       REDIRECT_URI: http://localhost:8080/callback
       POST_LOGOUT_URI: http://localhost:8080/
       KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
-    extra_hosts:
-      - "localhost:host-gateway"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     depends_on:
-      - idp
+      idp:
+        condition: service_healthy
 
 volumes:
   keystone-data:
