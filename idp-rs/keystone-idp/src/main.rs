@@ -77,7 +77,9 @@ async fn run(state: Arc<OidcRuntime>) -> Result<(), Box<dyn std::error::Error>> 
         "keystone-idp (rust) listening; JS idp/ remains compose default"
     );
 
-    axum::serve(listener, app(state))
+    // Peer address feeds the login throttle's per-IP key.
+    let service = app(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

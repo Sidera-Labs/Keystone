@@ -8,13 +8,15 @@ Scaffold for epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15) / iss
 
 | Module | Role |
 |--------|------|
-| `config` | Env-only config (`PORT`, `ISSUER`, `KEYSTONE_DEV`) — no secrets in source |
+| `config` | Env-only config (`PORT`, `ISSUER`, `KEYSTONE_DEV`, `KEYSTONE_TRUST_PROXY`) — no secrets in source |
 | `security` | Password / client-secret denylists (JS parity) |
-| `keys` | JWKS / cookie-key boundary (stub) |
-| `users` | Account verify boundary (stub) |
-| `oidc` | Provider surface (stub) |
-| `http` | axum router; `/healthz` live |
-| `views` | Login HTML boundary (stub) |
+| `keys` | Signing JWKS + cookie keys under `DATA_DIR` |
+| `users` | `users.json` load + bcrypt verify (constant work on unknown users) |
+| `oidc` | Discovery, auth-code flow, token, UserInfo, JWKS, interaction login |
+| `csrf` / `cookies` | Double-submit CSRF (`ks_csrf`) and cookie helpers |
+| `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`) |
+| `http` | axum router; `/healthz` |
+| `views` | Login / error HTML (port of `views.js`) |
 
 ## `/healthz` parity
 

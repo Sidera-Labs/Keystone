@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::config::Config;
 use crate::keys::{public_jwks_document, KeyMaterial};
+use crate::throttle::Throttle;
 use crate::users::UserStore;
 
 pub const TTL_ACCESS: u64 = 3600;
@@ -71,6 +72,9 @@ pub struct Interaction {
     pub scope: String,
     pub state: Option<String>,
     pub nonce: Option<String>,
+    /// Random value also set as a cookie on the browser that started `/auth`.
+    /// Knowing the uid alone is not enough to finish someone else's sign-in.
+    pub binding: String,
     pub expires_at: Instant,
 }
 
@@ -107,6 +111,7 @@ pub struct OidcRuntime {
     signing_jwk: Jwk,
     public_jwks: serde_json::Value,
     store: Mutex<Store>,
+    pub throttle: Mutex<Throttle>,
 }
 
 impl std::fmt::Debug for OidcRuntime {
@@ -149,7 +154,14 @@ impl OidcRuntime {
                 codes: HashMap::new(),
                 access_tokens: HashMap::new(),
             }),
+            throttle: Mutex::new(Throttle::default()),
         })
+    }
+
+    /// Secure cookies only under HTTPS: a browser drops a Secure cookie on
+    /// plain HTTP, which would break the loopback profile (JS parity).
+    pub fn secure_cookies(&self) -> bool {
+        self.config.issuer.starts_with("https:")
     }
 
     pub fn public_jwks(&self) -> &serde_json::Value {

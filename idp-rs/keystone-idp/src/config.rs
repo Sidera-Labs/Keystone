@@ -13,6 +13,8 @@ pub struct Config {
     pub port: u16,
     pub issuer: String,
     pub dev: bool,
+    /// `KEYSTONE_TRUST_PROXY`: take the client address from `X-Forwarded-For`.
+    pub trust_proxy: bool,
 }
 
 impl Config {
@@ -26,20 +28,26 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(3000);
         let issuer = env::var("ISSUER").unwrap_or_else(|_| format!("http://localhost:{port}"));
-        let dev = security_dev_flag();
+        let dev = env_flag("KEYSTONE_DEV");
+        let trust_proxy = env_flag("KEYSTONE_TRUST_PROXY");
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
         assert_boot_secrets(&demo_password, &demo_client_secret, dev)?;
         drop((demo_password, demo_client_secret));
 
-        Ok(Self { port, issuer, dev })
+        Ok(Self {
+            port,
+            issuer,
+            dev,
+            trust_proxy,
+        })
     }
 }
 
-fn security_dev_flag() -> bool {
+fn env_flag(name: &str) -> bool {
     matches!(
-        env::var("KEYSTONE_DEV")
+        env::var(name)
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -58,6 +66,7 @@ mod tests {
             port: 3000,
             issuer: "http://localhost:3000".into(),
             dev: false,
+            trust_proxy: false,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.to_ascii_lowercase().contains("password"));

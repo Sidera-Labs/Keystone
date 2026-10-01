@@ -56,6 +56,7 @@ mod tests {
             port: 3000,
             issuer: "http://localhost:3000".into(),
             dev: true,
+            trust_proxy: false,
         };
         let mut client = ClientConfig::from_env();
         client.client_secret = "ci-test-client-secret".into();

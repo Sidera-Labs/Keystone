@@ -1,6 +1,6 @@
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
@@ -10,9 +10,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::discovery::{jwks, openid_configuration};
-use super::interaction::{get_interaction, post_login};
+use super::interaction::{binding_cookie, get_interaction, post_login};
 use super::state::{
-    expires_in, AppState, Interaction, TTL_INTERACTION,
+    expires_in, random_token, AppState, Interaction, TTL_INTERACTION,
 };
 use super::token::token;
 
@@ -64,6 +64,8 @@ async fn authorize(State(state): State<AppState>, Query(q): Query<AuthQuery>) ->
     }
     let scope = q.scope.unwrap_or_else(|| "openid profile email".into());
     let uid = Uuid::new_v4().to_string();
+    let binding = random_token();
+    let cookie = binding_cookie(&uid, &binding, state.secure_cookies());
     state.put_interaction(Interaction {
         uid: uid.clone(),
         client_id: q.client_id,
@@ -71,9 +73,14 @@ async fn authorize(State(state): State<AppState>, Query(q): Query<AuthQuery>) ->
         scope,
         state: q.state,
         nonce: q.nonce,
+        binding,
         expires_at: expires_in(TTL_INTERACTION),
     });
-    Redirect::to(&format!("/interaction/{uid}")).into_response()
+    (
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to(&format!("/interaction/{uid}")),
+    )
+        .into_response()
 }
 
 async fn userinfo(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {

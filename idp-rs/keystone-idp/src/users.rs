@@ -199,12 +199,28 @@ impl UserStore {
         if is_denied_password(password) {
             return None;
         }
-        let user = self.find_by_username(username)?;
-        match bcrypt::verify(password, &user.password_hash) {
-            Ok(true) => Some(user),
+        let user = self.find_by_username(username);
+        // Always spend the bcrypt work, even on a miss, so response time does not
+        // reveal whether the username exists (JS `ABSENT_USER_HASH`).
+        let hash = match user {
+            Some(u) => u.password_hash.as_str(),
+            None => absent_user_hash(),
+        };
+        match bcrypt::verify(password, hash) {
+            Ok(true) => user,
             _ => None,
         }
     }
+}
+
+/// Same cost as real hashes; the input is random, so nothing can match it.
+fn absent_user_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut secret = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut secret);
+        bcrypt::hash(secret, 10).expect("bcrypt hash of random bytes")
+    })
 }
 
 #[cfg(test)]
@@ -242,6 +258,13 @@ mod tests {
         assert!(store.verify_user("alice", "wrong-password").is_none());
         assert!(store.verify_user("alice", "changeme").is_none());
         assert!(store.verify_user("missing", "correct-horse-lab-only").is_none());
+    }
+
+    #[test]
+    fn unknown_user_still_pays_for_a_real_cost_bcrypt() {
+        let hash = absent_user_hash();
+        assert!(hash.starts_with("$2b$10$"), "dummy must match real cost: {hash}");
+        assert!(!bcrypt::verify("", hash).unwrap());
     }
 
     #[test]
