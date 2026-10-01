@@ -8,7 +8,8 @@ set -euo pipefail
 
 ISSUER="${ISSUER:-http://localhost:3000}"
 DEMO_URL="${DEMO_URL:-http://localhost:8080}"
-USERNAME="${USERNAME:-michael}"
+# Not USERNAME: Windows always sets that to the OS account name.
+USERNAME="${KEYSTONE_USERNAME:-michael}"
 PASSWORD="${KEYSTONE_DEMO_PASSWORD:-${PASSWORD:-}}"
 EXPECT_SUB="${EXPECT_SUB:-usr_michael}"
 
@@ -73,6 +74,7 @@ hop -X POST "$(absolute "$next")/login" \
   --data-urlencode "csrf_token=$csrf" \
   --data-urlencode "username=$USERNAME" \
   --data-urlencode "password=$PASSWORD"
+[[ "$(status)" == 30* ]] || fail "sign-in as $USERNAME was refused"
 callback="$(follow_idp "$(location)")"
 [[ "$callback" == *code=* ]] || fail "sign-in did not return a code: $callback"
 hop "$callback"
