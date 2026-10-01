@@ -52,6 +52,7 @@ pub async fn token(
         account_id: auth_code.account_id.clone(),
         client_id: auth_code.client_id.clone(),
         scope: auth_code.scope.clone(),
+        session_id: auth_code.session_id.clone(),
         expires_at: expires_in(TTL_ACCESS),
     });
 
@@ -74,6 +75,46 @@ pub async fn token(
         "scope": auth_code.scope,
     }))
     .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RevocationForm {
+    pub token: Option<String>,
+    /// Accepted and ignored: only access tokens exist here (RFC 7009 §2.1
+    /// lets the server search across types regardless of the hint).
+    pub token_type_hint: Option<String>,
+}
+
+/// RFC 7009 token revocation (oidc-provider `revocation` feature). Unknown
+/// tokens and tokens of other clients get 200, so the response reveals nothing.
+pub async fn revocation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<RevocationForm>,
+) -> Response {
+    if headers.get(AUTHORIZATION).is_none() {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "no client authentication mechanism provided",
+        );
+    }
+    let authenticated = parse_basic(&headers).filter(|(id, secret)| {
+        *id == state.client.client_id && state.client.secret_matches(secret)
+    });
+    let Some((client_id, _)) = authenticated else {
+        return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
+    };
+    let Some(token) = form.token.filter(|t| !t.is_empty()) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing required parameter 'token'",
+        );
+    };
+    state.revoke_access_token(&token, &client_id);
+    StatusCode::OK.into_response()
 }
 
 fn parse_basic(headers: &HeaderMap) -> Option<(String, String)> {

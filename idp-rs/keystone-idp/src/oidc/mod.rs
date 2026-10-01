@@ -1,9 +1,11 @@
 //! OIDC authorization-code core (discovery / auth / token / userinfo / jwks)
-//! plus the interaction login UI.
+//! plus the interaction login UI, IdP session, RP-initiated logout and revocation.
 
 mod discovery;
 mod interaction;
+mod logout;
 mod routes;
+mod session;
 mod state;
 mod token;
 
@@ -470,5 +472,345 @@ mod parity_tests {
             out.push(h.await.unwrap());
         }
         out
+    }
+
+    // ---- #23: IdP session, RP-initiated logout, revocation ----
+
+    const LOGOUT: &str = "/session/end?client_id=keystone-demo&post_logout_redirect_uri=http://localhost:8080/&state=bye";
+
+    fn basic(secret: &str) -> String {
+        let raw = format!("keystone-demo:{secret}");
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        )
+    }
+
+    fn code_from(callback: &str) -> String {
+        callback
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    impl Browser {
+        /// Full sign-in through the login form → callback URL.
+        async fn sign_in(&mut self) -> String {
+            let uid = self.start(AUTH).await;
+            let csrf = self.login_page(&uid).await;
+            let res = self.submit(&uid, &csrf, "michael", PASSWORD).await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            location(&res)
+        }
+
+        /// Token response JSON for a code.
+        async fn exchange(&mut self, code: &str) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/token")
+                .header(header::AUTHORIZATION, basic("ci-test-client-secret"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            let body = format!(
+                "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback"
+            );
+            let res = self.send(req, Body::from(body)).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            body_json(res).await
+        }
+
+        async fn access_token_for_new_sign_in(&mut self) -> String {
+            let callback = self.sign_in().await;
+            self.exchange(&code_from(&callback)).await["access_token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        async fn userinfo_status(&mut self, access: &str) -> StatusCode {
+            let req = Request::builder()
+                .uri("/me")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"));
+            self.send(req, Body::empty()).await.status()
+        }
+
+        /// GET the logout page → its xsrf secret.
+        async fn logout_page(&mut self, uri: &str) -> String {
+            let res = self.get(uri).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            let html = body_text(res).await;
+            let marker = r#"name="xsrf" value=""#;
+            let start = html.find(marker).expect("xsrf field") + marker.len();
+            html[start..].split('"').next().unwrap().to_string()
+        }
+
+        async fn revoke(&mut self, auth: Option<&str>, form: &str) -> StatusCode {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/token/revocation")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(a) = auth {
+                req = req.header(header::AUTHORIZATION, a);
+            }
+            self.send(req, Body::from(form.to_string())).await.status()
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_in_browser_gets_sso_and_prompt_is_honored() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        browser.sign_in().await;
+        assert!(!browser.jar["ks_session"].is_empty());
+
+        // Second authorization: straight back to the client with a code.
+        let res = browser.get(AUTH).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let callback = location(&res);
+        assert!(callback.starts_with("http://localhost:8080/callback?code="));
+        let tokens = browser.exchange(&code_from(&callback)).await;
+        assert!(tokens["access_token"].is_string());
+
+        // prompt=login forces the login page despite the session.
+        let res = browser.get(&format!("{AUTH}&prompt=login")).await;
+        assert!(location(&res).starts_with("/interaction/"));
+
+        // prompt=none: code with a session, login_required without one.
+        let res = browser.get(&format!("{AUTH}&prompt=none")).await;
+        assert!(location(&res).contains("code="));
+        let mut stranger = Browser::new(&state);
+        let res = stranger.get(&format!("{AUTH}&prompt=none")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            location(&res),
+            "http://localhost:8080/callback?error=login_required&error_description=End-User%20authentication%20is%20required&state=walkthrough"
+        );
+        let res = stranger.get(&format!("{AUTH}&prompt=none%20login")).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn each_sign_in_gets_a_new_session_id() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        browser.sign_in().await;
+        let first = browser.jar["ks_session"].clone();
+        let uid = browser.start(&format!("{AUTH}&prompt=login")).await;
+        let csrf = browser.login_page(&uid).await;
+        browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        assert_ne!(browser.jar["ks_session"], first);
+        assert!(state.get_session(&first).is_none(), "old session is dropped");
+    }
+
+    #[tokio::test]
+    async fn logout_confirmed_clears_session_and_revokes_tokens() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let access = browser.access_token_for_new_sign_in().await;
+        assert_eq!(browser.userinfo_status(&access).await, StatusCode::OK);
+
+        let xsrf = browser.logout_page(LOGOUT).await;
+        let res = browser
+            .post_form("/session/end/confirm", &format!("xsrf={xsrf}&logout=yes"))
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "http://localhost:8080/?state=bye");
+        let cleared = set_cookies(&res).pop().unwrap();
+        assert!(cleared.starts_with("ks_session=;") && cleared.contains("Max-Age=0"));
+
+        assert_eq!(
+            browser.userinfo_status(&access).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let res = browser.get(AUTH).await;
+        assert!(
+            location(&res).starts_with("/interaction/"),
+            "must sign in again"
+        );
+
+        // The confirm form is single-use.
+        let res = browser
+            .post_form("/session/end/confirm", &format!("xsrf={xsrf}&logout=yes"))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn logout_declined_keeps_idp_session_but_ends_client_sign_in() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let access = browser.access_token_for_new_sign_in().await;
+        let before = browser.jar["ks_session"].clone();
+
+        let xsrf = browser.logout_page(LOGOUT).await;
+        let res = browser
+            .post_form("/session/end/confirm", &format!("xsrf={xsrf}"))
+            .await;
+        assert_eq!(location(&res), "http://localhost:8080/?state=bye");
+        assert_ne!(browser.jar["ks_session"], before, "session id rotates");
+        assert_eq!(
+            browser.userinfo_status(&access).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let res = browser.get(AUTH).await;
+        assert!(location(&res).contains("code="), "still signed in at the IdP");
+    }
+
+    #[tokio::test]
+    async fn logout_confirm_rejects_forgery() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        browser.sign_in().await;
+        browser.logout_page(LOGOUT).await;
+        let res = browser
+            .post_form("/session/end/confirm", "xsrf=guess&logout=yes")
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let res = browser.get(AUTH).await;
+        assert!(
+            location(&res).contains("code="),
+            "forged confirm must not sign out"
+        );
+
+        // No session at all (e.g. a cross-site POST without cookies).
+        let mut other = Browser::new(&state);
+        let res = other
+            .post_form("/session/end/confirm", "xsrf=x&logout=yes")
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn end_session_validates_client_and_redirect() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let res = browser
+            .get("/session/end?client_id=keystone-demo&post_logout_redirect_uri=http://evil.example/")
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(res).await["error_description"],
+            "post_logout_redirect_uri not registered"
+        );
+        let res = browser.get("/session/end?client_id=nope").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(res).await["error"], "invalid_client");
+        let res = browser.get("/session/end?id_token_hint=abc").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(res).await["error_description"],
+            "could not decode id_token_hint"
+        );
+
+        // No session: nothing to confirm, straight to the client.
+        let res = browser.get(LOGOUT).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "http://localhost:8080/?state=bye");
+        // Without an identified client a redirect is ignored.
+        let res = browser
+            .get("/session/end?post_logout_redirect_uri=http://localhost:8080/")
+            .await;
+        assert_eq!(location(&res), "/session/end/success");
+
+        let res = browser
+            .get("/session/end/success?client_id=keystone-demo")
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(body_text(res)
+            .await
+            .contains("Your sign-out with Keystone Demo App was successful."));
+        let res = browser.get("/session/end/success?client_id=nope").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn end_session_accepts_our_id_token_hint() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let callback = browser.sign_in().await;
+        let id_token = browser.exchange(&code_from(&callback)).await["id_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        browser
+            .logout_page(&format!(
+                "/session/end?id_token_hint={id_token}&post_logout_redirect_uri=http://localhost:8080/"
+            ))
+            .await;
+        let res = browser
+            .get(&format!(
+                "/session/end?id_token_hint={id_token}&client_id=other"
+            ))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // A token whose signature is not ours is refused.
+        let mut parts: Vec<&str> = id_token.split('.').collect();
+        parts[2] = "AAAA";
+        let forged = parts.join(".");
+        let res = browser
+            .get(&format!("/session/end?id_token_hint={forged}"))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(res).await["error_description"],
+            "could not validate id_token_hint"
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_follows_rfc7009() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let access = browser.access_token_for_new_sign_in().await;
+        let good = basic("ci-test-client-secret");
+
+        assert_eq!(
+            browser.revoke(None, "token=x").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            browser
+                .revoke(Some(&basic("wrong")), &format!("token={access}"))
+                .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            browser
+                .revoke(Some(&good), "token_type_hint=access_token")
+                .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            browser.revoke(Some(&good), "token=unknown").await,
+            StatusCode::OK
+        );
+
+        assert_eq!(browser.userinfo_status(&access).await, StatusCode::OK);
+        let form = format!("token={access}&token_type_hint=refresh_token");
+        assert_eq!(browser.revoke(Some(&good), &form).await, StatusCode::OK);
+        assert_eq!(
+            browser.userinfo_status(&access).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_advertises_logout_and_revocation() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let disco = body_json(browser.get("/.well-known/openid-configuration").await).await;
+        assert_eq!(
+            disco["end_session_endpoint"],
+            "http://127.0.0.1:3000/session/end"
+        );
+        assert_eq!(
+            disco["revocation_endpoint"],
+            "http://127.0.0.1:3000/token/revocation"
+        );
     }
 }

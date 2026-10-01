@@ -71,7 +71,13 @@ const STYLE: &str = r#"    :root { color-scheme: dark; }
       padding: 10px 12px;
       border-radius: 8px;
     }
-    .muted { font-size: 0.85rem; }"#;
+    .muted { font-size: 0.85rem; }
+    button.secondary {
+      margin-top: 12px;
+      background: transparent;
+      color: #e7ecf3;
+      border: 1px solid #334155;
+    }"#;
 
 fn layout(title: &str, body: &str) -> String {
     format!(
@@ -130,6 +136,38 @@ pub fn error_page(message: &str) -> String {
     )
 }
 
+/// RP-initiated logout confirmation (oidc-provider `logoutSource`). The form
+/// carries the anti-forgery secret; "Yes" posts `logout=yes`, "No" ends only
+/// this client's sign-in and keeps the IdP session.
+pub fn logout_confirm_page(xsrf: &str, host: &str) -> String {
+    let body = format!(
+        r#"
+      <h1>Sign out?</h1>
+      <p>Do you want to sign out of Keystone at {host}?</p>
+      <form method="post" action="/session/end/confirm">
+        <input type="hidden" name="xsrf" value="{xsrf}">
+        <button type="submit" name="logout" value="yes" autofocus>Yes, sign me out</button>
+        <button type="submit" class="secondary">No, stay signed in</button>
+      </form>
+    "#,
+        host = escape_html(host),
+        xsrf = escape_html(xsrf),
+    );
+    layout("Sign out of Keystone", &body)
+}
+
+/// Post-logout landing page when the client gave no redirect
+/// (oidc-provider `postLogoutSuccessSource`).
+pub fn logout_success_page(client_name: Option<&str>) -> String {
+    let with = client_name
+        .map(|n| format!(" with {}", escape_html(n)))
+        .unwrap_or_default();
+    layout(
+        "Signed out",
+        &format!("<h1>Signed out</h1><p>Your sign-out{with} was successful.</p>"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +212,18 @@ mod tests {
         assert!(html.contains(r#"class="error""#));
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn logout_pages_escape_and_carry_xsrf() {
+        let html = logout_confirm_page("s3cret", "<host>");
+        assert!(html.contains(r#"name="xsrf" value="s3cret""#));
+        assert!(html.contains(r#"action="/session/end/confirm""#));
+        assert!(html.contains(r#"name="logout" value="yes""#));
+        assert!(html.contains("&lt;host&gt;"));
+        let html = logout_success_page(Some("Keystone Demo App"));
+        assert!(html.contains("Your sign-out with Keystone Demo App was successful."));
+        assert!(logout_success_page(None).contains("Your sign-out was successful."));
     }
 
     #[test]

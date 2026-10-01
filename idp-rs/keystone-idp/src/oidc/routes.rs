@@ -10,11 +10,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::discovery::{jwks, openid_configuration};
-use super::interaction::{binding_cookie, get_interaction, post_login};
+use super::interaction::{binding_cookie, get_interaction, post_login, redirect_with_code, with_query};
+use super::logout::{end_session_get, end_session_post, end_session_confirm, end_session_success};
+use super::session::current_session;
 use super::state::{
     expires_in, random_token, AppState, Interaction, TTL_INTERACTION,
 };
-use super::token::token;
+use super::token::{revocation, token};
 
 pub fn oidc_router() -> Router<AppState> {
     Router::new()
@@ -28,6 +30,10 @@ pub fn oidc_router() -> Router<AppState> {
         .route("/me", get(userinfo))
         .route("/interaction/{uid}", get(get_interaction))
         .route("/interaction/{uid}/login", post(post_login))
+        .route("/session/end", get(end_session_get).post(end_session_post))
+        .route("/session/end/confirm", post(end_session_confirm))
+        .route("/session/end/success", get(end_session_success))
+        .route("/token/revocation", post(revocation))
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,9 +44,14 @@ pub struct AuthQuery {
     pub scope: Option<String>,
     pub state: Option<String>,
     pub nonce: Option<String>,
+    pub prompt: Option<String>,
 }
 
-async fn authorize(State(state): State<AppState>, Query(q): Query<AuthQuery>) -> Response {
+async fn authorize(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<AuthQuery>,
+) -> Response {
     if q.response_type != "code" {
         return (
             StatusCode::BAD_REQUEST,
@@ -62,20 +73,48 @@ async fn authorize(State(state): State<AppState>, Query(q): Query<AuthQuery>) ->
         )
             .into_response();
     }
-    let scope = q.scope.unwrap_or_else(|| "openid profile email".into());
+    let prompts: Vec<&str> = q.prompt.as_deref().unwrap_or("").split_whitespace().collect();
+    if prompts.contains(&"none") && prompts.len() > 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_request","error_description":"prompt none must only be used alone"})),
+        )
+            .into_response();
+    }
+
     let uid = Uuid::new_v4().to_string();
     let binding = random_token();
-    let cookie = binding_cookie(&uid, &binding, state.secure_cookies());
-    state.put_interaction(Interaction {
+    let request = Interaction {
         uid: uid.clone(),
         client_id: q.client_id,
         redirect_uri: q.redirect_uri,
-        scope,
+        scope: q.scope.unwrap_or_else(|| "openid profile email".into()),
         state: q.state,
         nonce: q.nonce,
         binding,
         expires_at: expires_in(TTL_INTERACTION),
-    });
+    };
+
+    // Already signed in here: skip the login page (single sign-on), unless the
+    // client asked to re-authenticate. Consent is implicit for the one
+    // first-party client, as in the JS `loadExistingGrant`.
+    let session = current_session(&state, &headers).filter(|_| !prompts.contains(&"login"));
+    if let Some(session) = session {
+        return redirect_with_code(&state, &request, &session.account_id, &session.id);
+    }
+    if prompts.contains(&"none") {
+        let mut params = vec![
+            ("error", "login_required"),
+            ("error_description", "End-User authentication is required"),
+        ];
+        if let Some(s) = &request.state {
+            params.push(("state", s));
+        }
+        return Redirect::to(&with_query(&request.redirect_uri, &params)).into_response();
+    }
+
+    let cookie = binding_cookie(&uid, &request.binding, state.secure_cookies());
+    state.put_interaction(request);
     (
         [(header::SET_COOKIE, cookie)],
         Redirect::to(&format!("/interaction/{uid}")),

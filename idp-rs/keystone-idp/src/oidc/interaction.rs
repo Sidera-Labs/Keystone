@@ -12,7 +12,10 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::state::{expires_in, random_token, AppState, AuthCode, TTL_CODE, TTL_INTERACTION};
+use super::session::{append_cookie, current_session, session_cookie};
+use super::state::{
+    expires_in, random_token, AppState, AuthCode, Interaction, TTL_CODE, TTL_INTERACTION,
+};
 use crate::cookies::{read_cookie, tokens_match, CookieSpec};
 use crate::csrf::{csrf_cookie, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
 use crate::throttle::login_keys;
@@ -38,7 +41,7 @@ pub fn binding_cookie(uid: &str, value: &str, secure: bool) -> String {
 }
 
 /// HTML response with the headers every interaction page carries.
-fn html(status: StatusCode, body: String) -> Response {
+pub(super) fn html(status: StatusCode, body: String) -> Response {
     let mut res = (status, body).into_response();
     let h = res.headers_mut();
     h.insert(
@@ -203,24 +206,59 @@ pub async fn post_login(
         return retry(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
 
+    // A sign-in always starts a new session; any earlier one in this browser
+    // is dropped rather than reused (no session fixation).
+    if let Some(old) = current_session(&state, &headers) {
+        state.destroy_session(&old.id);
+    }
+    let session = state.create_session(&account_id);
+    let mut res = redirect_with_code(&state, &interaction, &account_id, &session.id);
+    append_cookie(
+        &mut res,
+        &session_cookie(&session.id, state.secure_cookies()),
+    );
+    res
+}
+
+/// Mint a code for a finished (or already signed-in) authorization request and
+/// redirect to the client with it.
+pub(super) fn redirect_with_code(
+    state: &AppState,
+    request: &Interaction,
+    account_id: &str,
+    session_id: &str,
+) -> Response {
     let code = random_token();
     state.put_code(AuthCode {
         code: code.clone(),
-        client_id: interaction.client_id,
-        redirect_uri: interaction.redirect_uri.clone(),
-        account_id,
-        scope: interaction.scope,
-        nonce: interaction.nonce,
+        client_id: request.client_id.clone(),
+        redirect_uri: request.redirect_uri.clone(),
+        account_id: account_id.to_string(),
+        scope: request.scope.clone(),
+        nonce: request.nonce.clone(),
+        session_id: session_id.to_string(),
         expires_at: expires_in(TTL_CODE),
     });
-
-    let mut redirect = interaction.redirect_uri;
-    redirect.push(if redirect.contains('?') { '&' } else { '?' });
-    redirect.push_str("code=");
-    redirect.push_str(&percent_encode(&code));
-    if let Some(state_val) = &interaction.state {
-        redirect.push_str("&state=");
-        redirect.push_str(&percent_encode(state_val));
+    let mut params = vec![("code", code.as_str())];
+    if let Some(state_val) = &request.state {
+        params.push(("state", state_val));
     }
-    Redirect::to(&redirect).into_response()
+    Redirect::to(&with_query(&request.redirect_uri, &params)).into_response()
+}
+
+/// Append percent-encoded query parameters to a registered URI.
+pub(super) fn with_query(uri: &str, params: &[(&str, &str)]) -> String {
+    let mut out = uri.to_string();
+    for (i, (k, v)) in params.iter().enumerate() {
+        let sep = if i == 0 && !uri.contains('?') {
+            '?'
+        } else {
+            '&'
+        };
+        out.push(sep);
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&percent_encode(v));
+    }
+    out
 }

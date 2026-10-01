@@ -21,6 +21,7 @@ pub const TTL_ACCESS: u64 = 3600;
 pub const TTL_ID: u64 = 3600;
 pub const TTL_CODE: u64 = 600;
 pub const TTL_INTERACTION: u64 = 3600;
+pub const TTL_SESSION: u64 = 14 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -42,6 +43,11 @@ impl std::fmt::Debug for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Display name on the sign-out success page (JS `client_name`).
+    pub fn client_name(&self) -> &str {
+        "Keystone Demo App"
+    }
+
     pub fn from_env() -> Self {
         Self {
             client_id: std::env::var("DEMO_CLIENT_ID")
@@ -86,6 +92,8 @@ pub struct AuthCode {
     pub account_id: String,
     pub scope: String,
     pub nonce: Option<String>,
+    /// IdP session the code was issued under; logout revokes by it.
+    pub session_id: String,
     pub expires_at: Instant,
 }
 
@@ -95,13 +103,35 @@ pub struct AccessTokenRecord {
     pub account_id: String,
     pub client_id: String,
     pub scope: String,
+    pub session_id: String,
     pub expires_at: Instant,
+}
+
+/// Signed-in browser at the IdP (oidc-provider `Session`). The id is a random
+/// 256-bit value held only in an HttpOnly cookie and this map.
+#[derive(Clone)]
+pub struct Session {
+    pub id: String,
+    pub account_id: String,
+    pub expires_at: Instant,
+    /// Pending RP-initiated logout awaiting confirmation.
+    pub logout: Option<LogoutRequest>,
+}
+
+#[derive(Clone)]
+pub struct LogoutRequest {
+    /// Anti-forgery value echoed by the confirm form (oidc-provider `xsrf`).
+    pub secret: String,
+    pub client_id: Option<String>,
+    pub state: Option<String>,
+    pub post_logout_redirect_uri: Option<String>,
 }
 
 struct Store {
     interactions: HashMap<String, Interaction>,
     codes: HashMap<String, AuthCode>,
     access_tokens: HashMap<String, AccessTokenRecord>,
+    sessions: HashMap<String, Session>,
 }
 
 pub struct OidcRuntime {
@@ -153,6 +183,7 @@ impl OidcRuntime {
                 interactions: HashMap::new(),
                 codes: HashMap::new(),
                 access_tokens: HashMap::new(),
+                sessions: HashMap::new(),
             }),
             throttle: Mutex::new(Throttle::default()),
         })
@@ -221,6 +252,102 @@ impl OidcRuntime {
         Some(item)
     }
 
+    /// Start a fresh IdP session (never reuse an id across logins: no fixation).
+    pub fn create_session(&self, account_id: &str) -> Session {
+        let session = Session {
+            id: random_token(),
+            account_id: account_id.to_string(),
+            expires_at: expires_in(TTL_SESSION),
+            logout: None,
+        };
+        let mut store = self.store.lock().expect("store lock");
+        store.prune(Instant::now());
+        store.sessions.insert(session.id.clone(), session.clone());
+        session
+    }
+
+    /// Live session whose account still exists.
+    pub fn get_session(&self, id: &str) -> Option<Session> {
+        if id.is_empty() {
+            return None;
+        }
+        let store = self.store.lock().expect("store lock");
+        let session = store.sessions.get(id)?.clone();
+        if session.expires_at < Instant::now() || self.users.find_by_id(&session.account_id).is_none() {
+            return None;
+        }
+        Some(session)
+    }
+
+    pub fn destroy_session(&self, id: &str) {
+        self.store.lock().expect("store lock").sessions.remove(id);
+    }
+
+    pub fn set_logout_request(&self, session_id: &str, request: LogoutRequest) {
+        let mut store = self.store.lock().expect("store lock");
+        if let Some(session) = store.sessions.get_mut(session_id) {
+            session.logout = Some(request);
+        }
+    }
+
+    /// One-shot: a confirm form can be submitted once.
+    pub fn take_logout_request(&self, session_id: &str) -> Option<LogoutRequest> {
+        let mut store = self.store.lock().expect("store lock");
+        store.sessions.get_mut(session_id)?.logout.take()
+    }
+
+    /// Give a session a new id, keeping its sign-in (oidc-provider
+    /// `resetIdentifier` after a single-client logout).
+    pub fn rotate_session_id(&self, old_id: &str) -> Option<Session> {
+        let mut store = self.store.lock().expect("store lock");
+        let mut session = store.sessions.remove(old_id)?;
+        session.id = random_token();
+        store.sessions.insert(session.id.clone(), session.clone());
+        Some(session)
+    }
+
+    /// Revoke codes and access tokens issued under a session, for one client
+    /// or (None) all of them.
+    pub fn revoke_session_grants(&self, session_id: &str, client_id: Option<&str>) {
+        let matches = |sid: &str, cid: &str| sid == session_id && client_id.is_none_or(|c| c == cid);
+        let mut store = self.store.lock().expect("store lock");
+        store.codes.retain(|_, c| !matches(&c.session_id, &c.client_id));
+        store.access_tokens.retain(|_, t| !matches(&t.session_id, &t.client_id));
+    }
+
+    /// RFC 7009: drop the token if it belongs to `client_id`; silent otherwise.
+    pub fn revoke_access_token(&self, token: &str, client_id: &str) {
+        let mut store = self.store.lock().expect("store lock");
+        if store.access_tokens.get(token).is_some_and(|t| t.client_id == client_id) {
+            store.access_tokens.remove(token);
+        }
+    }
+
+    /// Audience of an ID token we signed. Expiry is not checked: a logout hint
+    /// is commonly an expired ID token (oidc-provider accepts those too).
+    pub fn id_token_hint_audience(&self, hint: &str) -> Result<String, &'static str> {
+        jwt::decode_header(hint).map_err(|_| "could not decode id_token_hint")?;
+        let jwk_value = self
+            .public_jwks
+            .get("keys")
+            .and_then(|k| k.get(0))
+            .ok_or("could not validate id_token_hint")?;
+        let jwk = Jwk::from_bytes(serde_json::to_vec(jwk_value).map_err(|_| "could not validate id_token_hint")?)
+            .map_err(|_| "could not validate id_token_hint")?;
+        let verifier = RS256
+            .verifier_from_jwk(&jwk)
+            .map_err(|_| "could not validate id_token_hint")?;
+        let (payload, _) =
+            jwt::decode_with_verifier(hint, &verifier).map_err(|_| "could not validate id_token_hint")?;
+        if payload.issuer() != Some(self.config.issuer.as_str()) {
+            return Err("could not validate id_token_hint");
+        }
+        payload
+            .audience()
+            .and_then(|aud| aud.first().map(|a| a.to_string()))
+            .ok_or("could not validate id_token_hint")
+    }
+
     pub fn mint_id_token(
         &self,
         account_id: &str,
@@ -278,6 +405,16 @@ impl OidcRuntime {
             .signer_from_jwk(&self.signing_jwk)
             .map_err(|e| e.to_string())?;
         jwt::encode_with_signer(&payload, &header, &signer).map_err(|e| e.to_string())
+    }
+}
+
+impl Store {
+    /// Drop expired entries so long-running processes do not grow unbounded.
+    fn prune(&mut self, now: Instant) {
+        self.interactions.retain(|_, i| i.expires_at >= now);
+        self.codes.retain(|_, c| c.expires_at >= now);
+        self.access_tokens.retain(|_, t| t.expires_at >= now);
+        self.sessions.retain(|_, s| s.expires_at >= now);
     }
 }
 
