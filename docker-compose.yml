@@ -53,5 +53,57 @@ services:
       idp:
         condition: service_healthy
 
+  # Rust IdP, dual-run beside the JS one (#24 phase 1). Opt-in:
+  #   docker compose --profile rust up --build
+  # It answers on 127.0.0.1 rather than localhost: browsers scope cookies by
+  # host, not port, so a different host keeps the two stacks' sessions apart.
+  idp-rs:
+    profiles: [rust]
+    build: ./idp-rs
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      PORT: 3000
+      ISSUER: http://127.0.0.1:3001
+      DEMO_CLIENT_ID: keystone-demo
+      DEMO_CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
+      DEMO_REDIRECT_URI: http://127.0.0.1:8081/callback
+      DEMO_POST_LOGOUT_URI: http://127.0.0.1:8081/
+      KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
+      KEYSTONE_DEMO_PASSWORD: ${KEYSTONE_DEMO_PASSWORD:-}
+      DATA_DIR: /data
+      USERS_FILE: /config/users.json
+    volumes:
+      # Its own keys: the containers run as different users, and each IdP's
+      # key files are 0600. Sharing one signing key is a flip-time decision.
+      - keystone-rs-data:/data
+      - ./idp/config/users.json:/config/users.json:ro
+
+  demo-app-rs:
+    profiles: [rust]
+    build: ./demo-app
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      ISSUER: http://127.0.0.1:3001
+      IDP_INTERNAL_URL: http://idp-rs:3000
+      CLIENT_ID: keystone-demo
+      CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
+      REDIRECT_URI: http://127.0.0.1:8081/callback
+      POST_LOGOUT_URI: http://127.0.0.1:8081/
+      KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      idp-rs:
+        condition: service_healthy
+
 volumes:
   keystone-data:
+  keystone-rs-data:
