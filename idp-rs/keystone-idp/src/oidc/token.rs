@@ -125,7 +125,29 @@ fn parse_basic(headers: &HeaderMap) -> Option<(String, String)> {
         .ok()?;
     let pair = String::from_utf8(decoded).ok()?;
     let (id, secret) = pair.split_once(':')?;
-    Some((id.to_string(), secret.to_string()))
+    // RFC 6749 §2.3.1: both halves are form-urlencoded before base64.
+    // openid-client encodes even '-' (%2D); oidc-provider decodes, so must we.
+    Some((form_urldecode(id)?, form_urldecode(secret)?))
+}
+
+/// application/x-www-form-urlencoded decoding of one value ('+' is a space).
+fn form_urldecode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 fn oauth_error(status: StatusCode, error: &str, desc: &str) -> Response {
@@ -134,4 +156,38 @@ fn oauth_error(status: StatusCode, error: &str, desc: &str) -> Response {
         Json(json!({ "error": error, "error_description": desc })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn basic_header(raw: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        let v = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw));
+        h.insert(AUTHORIZATION, v.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn basic_credentials_are_form_urldecoded() {
+        // What openid-client sends for keystone-demo / ci-test-client-secret.
+        let h = basic_header("keystone%2Ddemo:ci%2Dtest%2Dclient%2Dsecret");
+        assert_eq!(
+            parse_basic(&h),
+            Some(("keystone-demo".into(), "ci-test-client-secret".into()))
+        );
+        let h = basic_header("a+b:p%3Aw%25d");
+        assert_eq!(parse_basic(&h), Some(("a b".into(), "p:w%d".into())));
+        // Unencoded values still work.
+        let h = basic_header("keystone-demo:s3cret");
+        assert_eq!(parse_basic(&h), Some(("keystone-demo".into(), "s3cret".into())));
+    }
+
+    #[test]
+    fn malformed_escapes_are_rejected() {
+        assert_eq!(parse_basic(&basic_header("id:bad%2")), None);
+        assert_eq!(parse_basic(&basic_header("id:bad%zz")), None);
+        assert_eq!(parse_basic(&basic_header("id:%FF")), None, "not UTF-8");
+    }
 }
