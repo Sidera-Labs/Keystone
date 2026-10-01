@@ -8,9 +8,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::state::{
-    expires_in, random_token, AccessTokenRecord, AppState, TTL_ACCESS,
-};
+use super::state::{expires_in, random_token, AccessTokenRecord, AppState, TTL_ACCESS};
 
 #[derive(Debug, Deserialize)]
 pub struct TokenForm {
@@ -25,25 +23,49 @@ pub async fn token(
     Form(form): Form<TokenForm>,
 ) -> Response {
     let Some((client_id, client_secret)) = parse_basic(&headers) else {
-        return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client_secret_basic required");
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "client_secret_basic required",
+        );
     };
     if client_id != state.client.client_id || !state.client.secret_matches(&client_secret) {
-        return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "bad client credentials");
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "bad client credentials",
+        );
     }
     if form.grant_type != "authorization_code" {
-        return oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "authorization_code only");
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "authorization_code only",
+        );
     }
     let Some(code) = form.code.as_deref() else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "code required");
     };
     let Some(redirect_uri) = form.redirect_uri.as_deref() else {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "redirect_uri required");
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "redirect_uri required",
+        );
     };
     let Some(auth_code) = state.take_code(code) else {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "code invalid or expired");
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "code invalid or expired",
+        );
     };
     if auth_code.client_id != client_id || auth_code.redirect_uri != redirect_uri {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "code/client/redirect mismatch");
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "code/client/redirect mismatch",
+        );
     }
 
     let access_token = random_token();
@@ -108,7 +130,11 @@ pub async fn revocation(
         *id == state.client.client_id && state.client.secret_matches(secret)
     });
     let Some((client_id, _)) = authenticated else {
-        return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "client authentication failed",
+        );
     };
     let Some(token) = form.token.filter(|t| !t.is_empty()) else {
         return oauth_error(
@@ -168,7 +194,10 @@ mod tests {
 
     fn basic_header(raw: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
-        let v = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw));
+        let v = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        );
         h.insert(AUTHORIZATION, v.parse().unwrap());
         h
     }
@@ -185,7 +214,10 @@ mod tests {
         assert_eq!(parse_basic(&h), Some(("a b".into(), "p:w%d".into())));
         // Unencoded values still work.
         let h = basic_header("keystone-demo:s3cret");
-        assert_eq!(parse_basic(&h), Some(("keystone-demo".into(), "s3cret".into())));
+        assert_eq!(
+            parse_basic(&h),
+            Some(("keystone-demo".into(), "s3cret".into()))
+        );
     }
 
     #[test]

@@ -60,7 +60,10 @@ pub struct JwksDocument {
 
 impl JwksDocument {
     pub fn signing_kid(&self) -> Option<&str> {
-        self.keys.first().and_then(|k| k.get("kid")).and_then(|v| v.as_str())
+        self.keys
+            .first()
+            .and_then(|k| k.get("kid"))
+            .and_then(|v| v.as_str())
     }
 }
 
@@ -130,7 +133,10 @@ pub fn load_or_create_signing_jwks(file_path: &Path) -> Result<JwksDocument, Key
     if let Some(parent) = file_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_private_file(file_path, &format!("{}\n", serde_json::to_string_pretty(&jwks)?))?;
+    write_private_file(
+        file_path,
+        &format!("{}\n", serde_json::to_string_pretty(&jwks)?),
+    )?;
     Ok(jwks)
 }
 
@@ -143,9 +149,7 @@ pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysE
             .filter(|v| !v.is_empty())
             .collect();
         if keys.is_empty() {
-            return Err(KeysError(
-                "COOKIE_KEYS was set but empty".into(),
-            ));
+            return Err(KeysError("COOKIE_KEYS was set but empty".into()));
         }
         return Ok(keys);
     }
@@ -172,14 +176,14 @@ pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysE
     Ok(keys)
 }
 
-
 /// Public JWKS document (strips private RSA fields) for `GET /jwks`.
 pub fn public_jwks_document(jwks: &JwksDocument) -> Result<serde_json::Value, KeysError> {
     let mut keys = Vec::with_capacity(jwks.keys.len());
     for key in &jwks.keys {
-        let mut map = key.as_object().cloned().ok_or_else(|| {
-            KeysError("JWKS key is not an object".into())
-        })?;
+        let mut map = key
+            .as_object()
+            .cloned()
+            .ok_or_else(|| KeysError("JWKS key is not an object".into()))?;
         for private in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
             map.remove(private);
         }
@@ -226,7 +230,10 @@ mod tests {
         assert_eq!(first.keys[0]["alg"], "RS256");
         assert_eq!(first.keys[0]["use"], "sig");
         assert!(first.keys[0].get("n").is_some());
-        assert!(first.keys[0].get("d").is_some(), "private key persisted for signing");
+        assert!(
+            first.keys[0].get("d").is_some(),
+            "private key persisted for signing"
+        );
     }
 
     #[test]
@@ -274,7 +281,10 @@ mod tests {
         std::env::remove_var("COOKIE_KEYS");
         let keys = load_key_material(dir.path()).unwrap();
         let debug = format!("{keys:?}");
-        assert!(!debug.contains("\"d\""), "private JWK must not appear in Debug");
+        assert!(
+            !debug.contains("\"d\""),
+            "private JWK must not appear in Debug"
+        );
         assert!(!debug.contains(&keys.cookie_keys[0]));
         assert!(debug.contains("keystone-v1"));
     }

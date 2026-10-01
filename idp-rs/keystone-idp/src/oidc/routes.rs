@@ -10,12 +10,12 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::discovery::{jwks, openid_configuration};
-use super::interaction::{binding_cookie, get_interaction, post_login, redirect_with_code, with_query};
-use super::logout::{end_session_get, end_session_post, end_session_confirm, end_session_success};
-use super::session::current_session;
-use super::state::{
-    expires_in, random_token, AppState, Interaction, TTL_INTERACTION,
+use super::interaction::{
+    binding_cookie, get_interaction, post_login, redirect_with_code, with_query,
 };
+use super::logout::{end_session_confirm, end_session_get, end_session_post, end_session_success};
+use super::session::current_session;
+use super::state::{expires_in, random_token, AppState, Interaction, TTL_INTERACTION};
 use super::token::{revocation, token};
 
 pub fn oidc_router() -> Router<AppState> {
@@ -73,7 +73,12 @@ async fn authorize(
         )
             .into_response();
     }
-    let prompts: Vec<&str> = q.prompt.as_deref().unwrap_or("").split_whitespace().collect();
+    let prompts: Vec<&str> = q
+        .prompt
+        .as_deref()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
     if prompts.contains(&"none") && prompts.len() > 1 {
         return (
             StatusCode::BAD_REQUEST,
@@ -152,7 +157,5 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
         .ok()?;
-    value
-        .strip_prefix("Bearer ")
-        .map(|s| s.to_string())
+    value.strip_prefix("Bearer ").map(|s| s.to_string())
 }

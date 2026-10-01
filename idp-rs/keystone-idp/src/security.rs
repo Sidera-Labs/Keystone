@@ -6,14 +6,7 @@ use std::fmt;
 
 /// Passwords that must never be accepted (JS parity).
 pub const PASSWORD_DENYLIST: &[&str] = &[
-    "changeme",
-    "password",
-    "admin",
-    "123456",
-    "letmein",
-    "demo",
-    "keystone",
-    "secret",
+    "changeme", "password", "admin", "123456", "letmein", "demo", "keystone", "secret",
 ];
 
 /// Client secrets that must never ship in non-dev (JS parity).
@@ -49,7 +42,7 @@ pub fn is_denied_password(password: &str) -> bool {
 }
 
 pub fn is_denied_client_secret(secret: &str) -> bool {
-    CLIENT_SECRET_DENYLIST.iter().any(|d| *d == secret)
+    CLIENT_SECRET_DENYLIST.contains(&secret)
 }
 
 /// Fail if demo password is unset or denylisted (JS `assertDemoPassword`).

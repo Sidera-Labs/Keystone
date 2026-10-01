@@ -157,9 +157,7 @@ pub fn load_users(file_path: &Path, demo_password: &str) -> Result<UserStore, Us
     let mut users = Vec::with_capacity(records.len());
     for record in records {
         if record.id.is_empty() || record.username.is_empty() {
-            return Err(UsersError(
-                "Each user needs id and username".into(),
-            ));
+            return Err(UsersError("Each user needs id and username".into()));
         }
         let name = record
             .name
@@ -243,7 +241,9 @@ mod tests {
             r#"[{"id":"u1","username":"alice","email":"a@x","name":"Alice","email_verified":true}]"#,
         );
         let store = load_users(&path, "correct-horse-lab-only").unwrap();
-        let ok = store.verify_user("alice", "correct-horse-lab-only").unwrap();
+        let ok = store
+            .verify_user("alice", "correct-horse-lab-only")
+            .unwrap();
         assert_eq!(ok.id, "u1");
         assert_eq!(
             ok.claims(),
@@ -257,13 +257,18 @@ mod tests {
         );
         assert!(store.verify_user("alice", "wrong-password").is_none());
         assert!(store.verify_user("alice", "changeme").is_none());
-        assert!(store.verify_user("missing", "correct-horse-lab-only").is_none());
+        assert!(store
+            .verify_user("missing", "correct-horse-lab-only")
+            .is_none());
     }
 
     #[test]
     fn unknown_user_still_pays_for_a_real_cost_bcrypt() {
         let hash = absent_user_hash();
-        assert!(hash.starts_with("$2b$10$"), "dummy must match real cost: {hash}");
+        assert!(
+            hash.starts_with("$2b$10$"),
+            "dummy must match real cost: {hash}"
+        );
         assert!(!bcrypt::verify("", hash).unwrap());
     }
 
@@ -287,13 +292,13 @@ mod tests {
     #[test]
     fn debug_redacts_password_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_users(
-            dir.path(),
-            r#"[{"id":"u1","username":"alice"}]"#,
-        );
+        let path = write_users(dir.path(), r#"[{"id":"u1","username":"alice"}]"#);
         let store = load_users(&path, "correct-horse-lab-only").unwrap();
         let debug = format!("{store:?}");
-        assert!(!debug.contains("$2"), "bcrypt hash must not appear in Debug");
+        assert!(
+            !debug.contains("$2"),
+            "bcrypt hash must not appear in Debug"
+        );
         let user_debug = format!("{:?}", store.find_by_id("u1").unwrap());
         assert!(user_debug.contains("[redacted]"));
     }

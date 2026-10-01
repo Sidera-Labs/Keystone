@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use josekit::jwk::Jwk;
-use josekit::jws::RS256;
 use josekit::jws::JwsHeader;
+use josekit::jws::RS256;
 use josekit::jwt::{self, JwtPayload};
 use josekit::Value as JoseValue;
 use rand::RngCore;
@@ -50,8 +50,7 @@ impl ClientConfig {
 
     pub fn from_env() -> Self {
         Self {
-            client_id: std::env::var("DEMO_CLIENT_ID")
-                .unwrap_or_else(|_| "keystone-demo".into()),
+            client_id: std::env::var("DEMO_CLIENT_ID").unwrap_or_else(|_| "keystone-demo".into()),
             client_secret: std::env::var("DEMO_CLIENT_SECRET").unwrap_or_default(),
             redirect_uri: std::env::var("DEMO_REDIRECT_URI")
                 .unwrap_or_else(|_| "http://localhost:8080/callback".into()),
@@ -280,7 +279,9 @@ impl OidcRuntime {
         }
         let store = self.store.lock().expect("store lock");
         let session = store.sessions.get(id)?.clone();
-        if session.expires_at < Instant::now() || self.users.find_by_id(&session.account_id).is_none() {
+        if session.expires_at < Instant::now()
+            || self.users.find_by_id(&session.account_id).is_none()
+        {
             return None;
         }
         Some(session)
@@ -352,7 +353,11 @@ impl OidcRuntime {
     /// RFC 7009: drop the token if it belongs to `client_id`; silent otherwise.
     pub fn revoke_access_token(&self, token: &str, client_id: &str) {
         let mut store = self.store.lock().expect("store lock");
-        if store.access_tokens.get(token).is_some_and(|t| t.client_id == client_id) {
+        if store
+            .access_tokens
+            .get(token)
+            .is_some_and(|t| t.client_id == client_id)
+        {
             store.access_tokens.remove(token);
         }
     }
@@ -366,13 +371,15 @@ impl OidcRuntime {
             .get("keys")
             .and_then(|k| k.get(0))
             .ok_or("could not validate id_token_hint")?;
-        let jwk = Jwk::from_bytes(serde_json::to_vec(jwk_value).map_err(|_| "could not validate id_token_hint")?)
-            .map_err(|_| "could not validate id_token_hint")?;
+        let jwk = Jwk::from_bytes(
+            serde_json::to_vec(jwk_value).map_err(|_| "could not validate id_token_hint")?,
+        )
+        .map_err(|_| "could not validate id_token_hint")?;
         let verifier = RS256
             .verifier_from_jwk(&jwk)
             .map_err(|_| "could not validate id_token_hint")?;
-        let (payload, _) =
-            jwt::decode_with_verifier(hint, &verifier).map_err(|_| "could not validate id_token_hint")?;
+        let (payload, _) = jwt::decode_with_verifier(hint, &verifier)
+            .map_err(|_| "could not validate id_token_hint")?;
         if payload.issuer() != Some(self.config.issuer.as_str()) {
             return Err("could not validate id_token_hint");
         }
@@ -446,7 +453,8 @@ impl Store {
     fn revoke_grants(&mut self, session_id: &str, client_id: Option<&str>) {
         let matches =
             |sid: &str, cid: &str| sid == session_id && client_id.is_none_or(|c| c == cid);
-        self.codes.retain(|_, c| !matches(&c.session_id, &c.client_id));
+        self.codes
+            .retain(|_, c| !matches(&c.session_id, &c.client_id));
         self.access_tokens
             .retain(|_, t| !matches(&t.session_id, &t.client_id));
     }
@@ -455,7 +463,11 @@ impl Store {
         for c in self.codes.values_mut().filter(|c| c.session_id == from) {
             c.session_id = to.to_string();
         }
-        for t in self.access_tokens.values_mut().filter(|t| t.session_id == from) {
+        for t in self
+            .access_tokens
+            .values_mut()
+            .filter(|t| t.session_id == from)
+        {
             t.session_id = to.to_string();
         }
     }
