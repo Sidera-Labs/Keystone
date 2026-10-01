@@ -32,3 +32,17 @@ updates:
     directory: /demo-app
     schedule:
       interval: weekly
+
+  - package-ecosystem: cargo
+    directory: /idp-rs
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      idp-rs-dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /idp-rs
+    schedule:
+      interval: weekly

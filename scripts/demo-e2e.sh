@@ -37,14 +37,30 @@ fail() {
   exit 1
 }
 
-# demo /login → IdP /auth; prints where /auth sent us.
+# Follow redirects that stay on the IdP (oidc-provider resumes through
+# /auth/<uid>); stop at the login page or at anything leaving the IdP.
+# Prints where we stopped.
+follow_idp() {
+  local next="$1"
+  for _ in 1 2 3 4 5 6 7 8; do
+    if [[ "$next" == */interaction/* || ( "$next" == http* && "$next" != "${ISSUER%/}"* ) ]]; then
+      echo "$next"
+      return
+    fi
+    hop "$(absolute "$next")"
+    next="$(location)"
+    [[ -n "$next" ]] || fail "IdP stopped redirecting at $(status)"
+  done
+  fail "too many redirects at the IdP"
+}
+
+# demo /login → IdP /auth; prints where the IdP sent us.
 start_sign_in() {
   hop "$DEMO_URL/login"
   local auth
   auth="$(location)"
   [[ -n "$auth" ]] || fail "demo /login did not redirect"
-  hop "$(absolute "$auth")"
-  location
+  follow_idp "$auth"
 }
 
 echo "== Sign in through the demo app"
@@ -57,8 +73,8 @@ hop -X POST "$(absolute "$next")/login" \
   --data-urlencode "csrf_token=$csrf" \
   --data-urlencode "username=$USERNAME" \
   --data-urlencode "password=$PASSWORD"
-callback="$(location)"
-[[ "$callback" == *code=* ]] || fail "sign-in did not return a code"
+callback="$(follow_idp "$(location)")"
+[[ "$callback" == *code=* ]] || fail "sign-in did not return a code: $callback"
 hop "$callback"
 [[ "$(status)" == 30* ]] || fail "demo callback failed"
 hop "$DEMO_URL/"
@@ -82,7 +98,7 @@ xsrf="$(field xsrf)"
 hop -X POST "$(absolute /session/end/confirm)" \
   --data-urlencode "xsrf=$xsrf" \
   --data-urlencode "logout=yes"
-back="$(location)"
+back="$(follow_idp "$(location)")"
 [[ "$back" == "$DEMO_URL"* ]] || fail "logout did not return to the demo app: $back"
 hop "$back"
 if grep -q "$EXPECT_SUB" "$BODY"; then fail "demo still shows claims after logout"; fi

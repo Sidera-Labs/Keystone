@@ -1,6 +1,6 @@
 # `idp-rs` — Rust Keystone IdP (strangler)
 
-Scaffold for epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15) / issue [#17](https://github.com/Sidera-Labs/Keystone/issues/17).
+Rust rewrite of the Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15). Ported so far: boot gates, keys, users, the authorization-code flow, the login UI, IdP sessions, RP-initiated logout and token revocation.
 
 **Compose still defaults to JS `idp/`.** This workspace is additive only.
 
@@ -12,11 +12,11 @@ Scaffold for epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15) / iss
 | `security` | Password / client-secret denylists (JS parity) |
 | `keys` | Signing JWKS + cookie keys under `DATA_DIR` |
 | `users` | `users.json` load + bcrypt verify (constant work on unknown users) |
-| `oidc` | Discovery, auth-code flow, token, UserInfo, JWKS, interaction login |
+| `oidc` | Discovery, auth-code flow, token, UserInfo, JWKS, interaction login, IdP session (`ks_session`), `/session/end`, `/token/revocation` |
 | `csrf` / `cookies` | Double-submit CSRF (`ks_csrf`) and cookie helpers |
 | `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`) |
 | `http` | axum router; `/healthz` |
-| `views` | Login / error HTML (port of `views.js`) |
+| `views` | Login / error / sign-out HTML (port of `views.js`) |
 
 ## `/healthz` parity
 
@@ -32,11 +32,9 @@ Scaffold for epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15) / iss
 |------|-------|-----|
 | HTTP | `axum` + `tokio` | Audited Tokio stack; no hand-rolled server |
 | JSON | `serde` / `serde_json` | Standard |
-| Password hashing (next) | `argon2` | Memory-hard; no plaintext / no bcrypt DIY |
-| JWT / JWKS (next) | `jsonwebtoken` (or `josekit`) | Prefer well-audited JWT — **no DIY JWT crypto** |
+| Password verify | `bcrypt` | Reads the JS `users.json` hashes; `argon2` for new hashes later |
+| JWT / JWKS | `josekit` | Well-audited JOSE — **no DIY JWT crypto** |
 | TLS (optional later) | `rustls` | Modern TLS without OpenSSL binding pain |
-
-Slate: please bar-check this set before we pull crypto crates into `Cargo.toml`.
 
 ## Local
 
@@ -47,12 +45,40 @@ cargo run -p keystone-idp
 # GET http://localhost:3000/healthz
 ```
 
-## CI path for Tess
+## CI
 
-Workflow job `rust-idp` in `.github/workflows/test.yml`:
+`.github/workflows/test.yml`:
 
-- `working-directory: idp-rs`
-- `dtolnay/rust-toolchain@stable`
-- `cargo test -p keystone-idp`
+| Job | What it checks |
+|-----|----------------|
+| `rust-idp` | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test`, negative boot gates |
+| `parity (js)` / `parity (rust)` | The same black-box scripts against each IdP, with the real demo app in front |
 
-Smoke: binary boots under test env with `ISSUER` + `KEYSTONE_DEV=1`; hit `/healthz`.
+`.github/workflows/security.yml` adds `rust (idp-rs)`: `cargo audit --deny warnings` (RustSec), next to gitleaks and `npm audit` for the JS that still ships.
+
+### Parity harness
+
+Each `parity` row starts one IdP on `localhost:3000` and the unmodified demo app on `localhost:8080` (wired like compose, `IDP_INTERNAL_URL` for the back channel), then runs:
+
+| Script | Covers |
+|--------|--------|
+| `scripts/oidc-walkthrough.sh` | discovery → `/auth` → CSRF-protected login → code → token → UserInfo |
+| `scripts/demo-e2e.sh` | openid-client with PKCE: sign in, SSO on a second sign-in, logout with confirmation, IdP session gone |
+| `scripts/check-throttle.sh` | brute-force lockout (429). Runs last: it locks the runner's IP |
+
+The scripts only speak HTTP, so they cannot tell the implementations apart; a behavior difference shows up as one row failing.
+
+**A slice is "parity green" when** its PR adds or extends a script (or an assertion in one) for the behavior it ports, and both `parity` rows pass. Rust unit and HTTP tests in `cargo test` cover the detail that black-box scripts can't reach (rejection paths, cookie attributes, races).
+
+Not covered yet: `scripts/check-persistence.sh` (a session survives an IdP restart) runs against JS only, in the `integration` job. Rust keeps state in memory until that is ported.
+
+### Run locally
+
+```bash
+# terminal 1: one IdP (Rust shown; JS is `cd idp && node src/index.js`)
+cd idp-rs && KEYSTONE_DEV=1 ISSUER=http://localhost:3000   KEYSTONE_DEMO_PASSWORD=test-password-ok DEMO_CLIENT_SECRET=ci-test-client-secret   USERS_FILE=../idp/config/users.json cargo run -p keystone-idp
+# terminal 2: the demo app
+cd demo-app && ISSUER=http://localhost:3000 IDP_INTERNAL_URL=http://127.0.0.1:3000   CLIENT_SECRET=ci-test-client-secret KEYSTONE_DEV=1 node src/index.js
+# terminal 3
+KEYSTONE_DEMO_PASSWORD=test-password-ok DEMO_CLIENT_SECRET=ci-test-client-secret bash scripts/demo-e2e.sh
+```

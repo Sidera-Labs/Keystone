@@ -93,6 +93,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: idp-rs
+      - name: rustfmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy -p keystone-idp --all-targets -- -D warnings
       - name: Cargo test
         run: cargo test -p keystone-idp
         env:
@@ -102,3 +111,85 @@ jobs:
           DEMO_CLIENT_SECRET: ci-test-client-secret
       - name: Negative boot gates
         run: ./scripts/negative-boot.sh
+
+  # The same black-box scripts against both IdPs, with the real demo app in
+  # front. A Rust slice is "parity green" when its row passes here for the
+  # behavior it ports. See idp-rs/README.md.
+  parity:
+    name: parity (${{ matrix.idp }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        idp: [js, rust]
+    env:
+      KEYSTONE_DEV: "1"
+      KEYSTONE_DEMO_PASSWORD: test-password-ok
+      DEMO_CLIENT_SECRET: ci-test-client-secret
+      ISSUER: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            idp/package-lock.json
+            demo-app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.idp == 'rust'
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.idp == 'rust'
+        with:
+          workspaces: idp-rs
+
+      - name: Build Rust IdP
+        if: matrix.idp == 'rust'
+        working-directory: idp-rs
+        run: cargo build -p keystone-idp
+
+      - name: Start IdP (${{ matrix.idp }})
+        env:
+          DATA_DIR: ${{ runner.temp }}/keystone-data
+          USERS_FILE: ${{ github.workspace }}/idp/config/users.json
+        run: |
+          if [ "${{ matrix.idp }}" = js ]; then
+            (cd idp && npm ci && node src/index.js > "$RUNNER_TEMP/idp.log" 2>&1 &)
+          else
+            idp-rs/target/debug/keystone-idp > "$RUNNER_TEMP/idp.log" 2>&1 &
+          fi
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:3000/healthz > /dev/null && { echo "IdP up after ${i}s"; exit 0; }
+            sleep 1
+          done
+          echo "IdP did not become healthy" >&2; cat "$RUNNER_TEMP/idp.log" >&2; exit 1
+
+      # Same wiring as compose: public issuer for the browser, internal URL
+      # (client_secret_basic) for the back channel.
+      - name: Start demo app
+        env:
+          CLIENT_SECRET: ci-test-client-secret
+          IDP_INTERNAL_URL: http://127.0.0.1:3000
+        run: |
+          (cd demo-app && npm ci && node src/index.js > "$RUNNER_TEMP/demo.log" 2>&1 &)
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8080/healthz > /dev/null && { echo "demo up after ${i}s"; exit 0; }
+            sleep 1
+          done
+          echo "demo app did not become healthy" >&2; cat "$RUNNER_TEMP/demo.log" >&2; exit 1
+
+      - name: OIDC authorization-code walkthrough
+        run: bash scripts/oidc-walkthrough.sh
+
+      - name: Demo app sign-in, SSO, logout
+        run: bash scripts/demo-e2e.sh
+
+      # Last: it locks out this runner's IP for 15 minutes.
+      - name: Login throttle locks out a brute-force run
+        run: bash scripts/check-throttle.sh
+
+      - name: Logs
+        if: always()
+        run: |
+          echo "--- IdP log"; cat "$RUNNER_TEMP/idp.log" || true
+          echo "--- demo log"; cat "$RUNNER_TEMP/demo.log" || true

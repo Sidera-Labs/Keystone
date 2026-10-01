@@ -49,3 +49,16 @@ jobs:
       - name: npm audit (moderate and above)
         working-directory: ${{ matrix.workspace }}
         run: npm audit --audit-level=moderate
+
+  cargo-audit:
+    name: rust (idp-rs)
+    needs: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit (RustSec advisories)
+        working-directory: idp-rs
+        run: cargo audit --deny warnings
