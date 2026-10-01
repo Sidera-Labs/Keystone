@@ -70,7 +70,7 @@ The scripts only speak HTTP, so they cannot tell the implementations apart; a be
 
 **A slice is "parity green" when** its PR adds or extends a script (or an assertion in one) for the behavior it ports, and both `parity` rows pass. Rust unit and HTTP tests in `cargo test` cover the detail that black-box scripts can't reach (rejection paths, cookie attributes, races).
 
-Not covered yet: `scripts/check-persistence.sh` (a session survives an IdP restart) runs against JS only, in the `integration` job. Rust keeps state in memory until that is ported.
+Not covered yet: `scripts/check-persistence.sh` (a session survives an IdP restart) runs against JS only, in the `integration` job. Rust keeps state in memory until that is ported ([#40](https://github.com/Sidera-Labs/Keystone/issues/40)).
 
 ### Run locally
 
