@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# End-to-end check with the real demo app (openid-client, PKCE) in front of an
+# already-running IdP — JS or Rust. Drives a browser-like cookie jar through:
+#   sign in → claims shown → SSO on a second sign-in → RP-initiated logout
+#   with confirmation → claims gone → IdP session gone.
+# Requires curl only. Password comes from env — never a shipped placeholder.
+set -euo pipefail
+
+ISSUER="${ISSUER:-http://localhost:3000}"
+DEMO_URL="${DEMO_URL:-http://localhost:8080}"
+USERNAME="${USERNAME:-michael}"
+PASSWORD="${KEYSTONE_DEMO_PASSWORD:-${PASSWORD:-}}"
+EXPECT_SUB="${EXPECT_SUB:-usr_michael}"
+
+if [[ -z "$PASSWORD" || "$PASSWORD" == "changeme" ]]; then
+  echo "Set KEYSTONE_DEMO_PASSWORD (not changeme) before this check." >&2
+  exit 1
+fi
+
+JAR="$(mktemp)"
+BODY="$(mktemp)"
+HDRS="$(mktemp)"
+trap 'rm -f "$JAR" "$BODY" "$HDRS"' EXIT
+
+# One request, no redirect following; status and Location read from $HDRS.
+hop() { curl -sS -c "$JAR" -b "$JAR" -D "$HDRS" -o "$BODY" --max-redirs 0 "$@"; }
+status() { head -1 "$HDRS" | cut -d' ' -f2; }
+location() { grep -i '^location:' "$HDRS" | head -1 | cut -d' ' -f2- | tr -d '\r'; }
+absolute() { if [[ "$1" == http* ]]; then echo "$1"; else echo "${ISSUER%/}$1"; fi; }
+field() { grep -o "name=\"$1\" value=\"[^\"]*\"" "$BODY" | head -1 | sed 's/.*value="//; s/"$//'; }
+ok() { echo "ok: $*"; }
+fail() {
+  echo "FAIL: $*" >&2
+  echo "--- last response ($(status))" >&2
+  head -c 800 "$BODY" >&2
+  echo >&2
+  exit 1
+}
+
+# demo /login → IdP /auth; prints where /auth sent us.
+start_sign_in() {
+  hop "$DEMO_URL/login"
+  local auth
+  auth="$(location)"
+  [[ -n "$auth" ]] || fail "demo /login did not redirect"
+  hop "$(absolute "$auth")"
+  location
+}
+
+echo "== Sign in through the demo app"
+next="$(start_sign_in)"
+[[ "$next" == */interaction/* ]] || fail "expected the login page, got: $next"
+hop "$(absolute "$next")"
+csrf="$(field csrf_token)"
+[[ -n "$csrf" ]] || fail "login page carried no csrf_token"
+hop -X POST "$(absolute "$next")/login" \
+  --data-urlencode "csrf_token=$csrf" \
+  --data-urlencode "username=$USERNAME" \
+  --data-urlencode "password=$PASSWORD"
+callback="$(location)"
+[[ "$callback" == *code=* ]] || fail "sign-in did not return a code"
+hop "$callback"
+[[ "$(status)" == 30* ]] || fail "demo callback failed"
+hop "$DEMO_URL/"
+grep -q "$EXPECT_SUB" "$BODY" || fail "demo / does not show the signed-in claims"
+ok "demo shows claims for $EXPECT_SUB"
+
+echo "== Second sign-in reuses the IdP session (SSO)"
+next="$(start_sign_in)"
+[[ "$next" == *code=* ]] || fail "expected a code without the form, got: $next"
+hop "$next"
+ok "no login form the second time"
+
+echo "== Log out through the demo app"
+hop "$DEMO_URL/logout"
+end_session="$(location)"
+[[ "$end_session" == */session/end* ]] || fail "demo /logout did not go to end_session: $end_session"
+hop "$(absolute "$end_session")"
+[[ "$(status)" == 200 ]] || fail "end_session did not show a confirmation"
+xsrf="$(field xsrf)"
+[[ -n "$xsrf" ]] || fail "logout page carried no xsrf"
+hop -X POST "$(absolute /session/end/confirm)" \
+  --data-urlencode "xsrf=$xsrf" \
+  --data-urlencode "logout=yes"
+back="$(location)"
+[[ "$back" == "$DEMO_URL"* ]] || fail "logout did not return to the demo app: $back"
+hop "$back"
+if grep -q "$EXPECT_SUB" "$BODY"; then fail "demo still shows claims after logout"; fi
+ok "demo session cleared"
+
+next="$(start_sign_in)"
+[[ "$next" == */interaction/* ]] || fail "IdP session survived logout: $next"
+ok "IdP session ended; sign-in asks for credentials again"
+
+echo "Done."
