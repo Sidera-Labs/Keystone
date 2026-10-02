@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::security::{assert_demo_password, is_denied_password, SecurityError};
+use crate::security::{assert_demo_password, is_denied_password, SecurityError, PASSWORD_DENYLIST};
 
 /// Error loading or verifying users.
 #[derive(Debug)]
@@ -153,12 +153,35 @@ pub fn load_users(file_path: &Path, demo_password: &str) -> Result<UserStore, Us
         )));
     }
 
+    // Users without a hash fall back to KEYSTONE_DEMO_PASSWORD; more than one
+    // would silently share it (JS parity: refuse to boot).
+    let sharing: Vec<&str> = records
+        .iter()
+        .filter(|r| r.password_hash.as_deref().is_none_or(str::is_empty))
+        .map(|r| {
+            if r.username.is_empty() {
+                "(unnamed)"
+            } else {
+                r.username.as_str()
+            }
+        })
+        .collect();
+    if sharing.len() > 1 {
+        return Err(UsersError(format!(
+            "{} users have no password_hash and would all share KEYSTONE_DEMO_PASSWORD ({}). \
+Give each user its own bcrypt password_hash.",
+            sharing.len(),
+            sharing.join(", ")
+        )));
+    }
+
     let demo_hash = bcrypt::hash(demo_password, 10)?;
     let mut users = Vec::with_capacity(records.len());
     for record in records {
         if record.id.is_empty() || record.username.is_empty() {
             return Err(UsersError("Each user needs id and username".into()));
         }
+        assert_no_denylisted_hash(&record.username, record.password_hash.as_deref())?;
         let name = record
             .name
             .filter(|n| !n.is_empty())
@@ -181,6 +204,23 @@ pub fn load_users(file_path: &Path, demo_password: &str) -> Result<UserStore, Us
         users,
         source_path: file_path.to_path_buf(),
     })
+}
+
+/// A user may carry its own bcrypt hash, which the boot-time password check
+/// never sees. Refuse to start rather than let a placeholder in that way.
+fn assert_no_denylisted_hash(username: &str, hash: Option<&str>) -> Result<(), UsersError> {
+    let Some(hash) = hash.filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+    for denied in PASSWORD_DENYLIST {
+        if bcrypt::verify(denied, hash).unwrap_or(false) {
+            return Err(UsersError(format!(
+                "User {username} has a password_hash for a denylisted password ({denied}). \
+Pick a password that is not a shipped placeholder."
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl UserStore {
@@ -280,6 +320,29 @@ mod tests {
 
         let empty = write_users(dir.path(), "[]");
         assert!(load_users(&empty, "correct-horse-lab-only").is_err());
+    }
+
+    #[test]
+    fn several_users_sharing_the_demo_password_refuse_to_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_users(
+            dir.path(),
+            r#"[{"id":"u1","username":"alice"},{"id":"u2","username":"bob"}]"#,
+        );
+        let err = load_users(&path, "correct-horse-lab-only").unwrap_err();
+        assert!(err.message().contains("alice, bob"), "{}", err.message());
+    }
+
+    #[test]
+    fn a_hash_of_a_denylisted_password_refuses_to_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = bcrypt::hash("changeme", 4).unwrap();
+        let path = write_users(
+            dir.path(),
+            &format!(r#"[{{"id":"u1","username":"alice","password_hash":"{hash}"}}]"#),
+        );
+        let err = load_users(&path, "correct-horse-lab-only").unwrap_err();
+        assert!(err.message().contains("denylisted"), "{}", err.message());
     }
 
     #[test]
