@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     let users = match load_users(&users_path, &demo_password) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("keystone-idp users load failed: {err}");
+            eprintln!("keystone-idp boot refused: users: {err}");
             return ExitCode::from(1);
         }
     };
@@ -79,6 +79,18 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some(code) = runtime.setup_code() {
+        // Plain stderr as well as the log, so `docker compose logs idp` shows
+        // it regardless of RUST_LOG.
+        tracing::warn!("no users yet: first-run setup is open");
+        let issuer = runtime.config.issuer.trim_end_matches('/');
+        eprintln!();
+        eprintln!("  Keystone has no users yet.");
+        eprintln!("  Open {issuer}/setup from this machine and enter setup code: {code}");
+        eprintln!("  (The code changes on every restart until the first admin exists.)");
+        eprintln!();
+    }
 
     if let Err(err) = run(runtime) {
         eprintln!("keystone-idp error: {err}");

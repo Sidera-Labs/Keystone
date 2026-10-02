@@ -132,25 +132,37 @@ pub fn users_file_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("config/users.json"))
 }
 
-/// Load users from JSON. Fails if file missing/empty or records lack id/username.
+/// Load users from JSON.
 ///
-/// `demo_password` must already pass [`assert_demo_password`] (also checked here).
-/// Overlay bcrypt hash (cost 10) when a record has no `password_hash`.
+/// A missing file or `[]` means "not configured yet": an empty store, and the
+/// IdP serves first-run setup instead of refusing to boot (#6). Malformed
+/// files and records without id/username still fail.
+///
+/// `demo_password` is optional. When set it must not be a placeholder; it is
+/// only used (bcrypt cost 10) for the one user allowed without a
+/// `password_hash`, and that user needs it.
 pub fn load_users(file_path: &Path, demo_password: &str) -> Result<UserStore, UsersError> {
-    assert_demo_password(demo_password)?;
+    if !demo_password.is_empty() {
+        assert_demo_password(demo_password)?;
+    }
+    let empty = || UserStore {
+        users: Vec::new(),
+        source_path: file_path.to_path_buf(),
+    };
 
-    let raw = fs::read_to_string(file_path).map_err(|err| {
-        UsersError(format!(
-            "No local users found in {}: {err}",
-            file_path.display()
-        ))
-    })?;
+    let raw = match fs::read_to_string(file_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty()),
+        Err(err) => {
+            return Err(UsersError(format!(
+                "Could not read {}: {err}",
+                file_path.display()
+            )))
+        }
+    };
     let records: Vec<UserRecord> = serde_json::from_str(&raw)?;
     if records.is_empty() {
-        return Err(UsersError(format!(
-            "No local users found in {}",
-            file_path.display()
-        )));
+        return Ok(empty());
     }
 
     // Users without a hash fall back to KEYSTONE_DEMO_PASSWORD; more than one
@@ -175,7 +187,18 @@ Give each user its own bcrypt password_hash.",
         )));
     }
 
-    let demo_hash = bcrypt::hash(demo_password, 10)?;
+    if let (Some(name), true) = (sharing.first(), demo_password.is_empty()) {
+        return Err(UsersError(format!(
+            "User {name} has no password_hash and KEYSTONE_DEMO_PASSWORD is unset. \
+Give it a password with `keystone-idp user passwd {name}`, or set KEYSTONE_DEMO_PASSWORD."
+        )));
+    }
+
+    let demo_hash = if sharing.is_empty() {
+        String::new()
+    } else {
+        bcrypt::hash(demo_password, 10)?
+    };
     let mut users = Vec::with_capacity(records.len());
     for record in records {
         if record.id.is_empty() || record.username.is_empty() {
@@ -224,6 +247,11 @@ Pick a password that is not a shipped placeholder."
 }
 
 impl UserStore {
+    /// No users yet: the IdP is in first-run setup.
+    pub fn is_empty(&self) -> bool {
+        self.users.is_empty()
+    }
+
     pub fn find_by_id(&self, id: &str) -> Option<&User> {
         self.users.iter().find(|u| u.id == id)
     }
@@ -313,13 +341,43 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_empty_users_file_fails() {
+    fn missing_or_empty_users_file_is_first_run_not_a_crash() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope.json");
-        assert!(load_users(&missing, "correct-horse-lab-only").is_err());
+        assert!(load_users(&missing, "").unwrap().is_empty());
 
         let empty = write_users(dir.path(), "[]");
-        assert!(load_users(&empty, "correct-horse-lab-only").is_err());
+        assert!(load_users(&empty, "").unwrap().is_empty());
+
+        let broken = write_users(dir.path(), "{not json");
+        assert!(
+            load_users(&broken, "").is_err(),
+            "a broken file is not 'empty'"
+        );
+    }
+
+    #[test]
+    fn demo_password_is_optional_unless_a_user_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = bcrypt::hash("own-password-123", 4).unwrap();
+        let own = write_users(
+            dir.path(),
+            &format!(r#"[{{"id":"u1","username":"alice","password_hash":"{hash}"}}]"#),
+        );
+        let store = load_users(&own, "").unwrap();
+        assert!(store.verify_user("alice", "own-password-123").is_some());
+
+        let needs = write_users(dir.path(), r#"[{"id":"u1","username":"alice"}]"#);
+        let err = load_users(&needs, "").unwrap_err();
+        assert!(
+            err.message().contains("user passwd alice"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            load_users(&needs, "changeme").is_err(),
+            "a placeholder is still refused"
+        );
     }
 
     #[test]

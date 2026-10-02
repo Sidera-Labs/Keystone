@@ -97,7 +97,7 @@ fn bound_to_this_browser(headers: &HeaderMap, binding: &str) -> bool {
 /// Client address for the throttle. Behind a TLS terminator
 /// (`KEYSTONE_TRUST_PROXY`), the leftmost `X-Forwarded-For` entry, as Express
 /// `trust proxy: true` does; otherwise the socket peer.
-fn client_ip(
+pub(super) fn client_ip(
     state: &AppState,
     headers: &HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -122,6 +122,11 @@ pub async fn get_interaction(
     Path(uid): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    // Nobody can sign in yet: send the operator to create the first admin,
+    // then back to this sign-in (#6).
+    if !state.is_configured() {
+        return super::setup::setup_redirect(Some(&format!("/interaction/{uid}")));
+    }
     match state.get_interaction(&uid) {
         Some(interaction) if bound_to_this_browser(&headers, &interaction.binding) => {
             login_response(&state, &uid, StatusCode::OK, None)
@@ -195,15 +200,11 @@ pub async fn post_login(
     // bcrypt is CPU-bound; keep it off the async workers.
     let verifier = state.clone();
     let (username, password) = (form.username, form.password);
-    let account_id = tokio::task::spawn_blocking(move || {
-        verifier
-            .users
-            .verify_user(&username, &password)
-            .map(|u| u.id.clone())
-    })
-    .await
-    .ok()
-    .flatten();
+    let account_id =
+        tokio::task::spawn_blocking(move || verifier.verify_user(&username, &password))
+            .await
+            .ok()
+            .flatten();
 
     state.throttle.lock().expect("throttle lock").finish(
         &keys,

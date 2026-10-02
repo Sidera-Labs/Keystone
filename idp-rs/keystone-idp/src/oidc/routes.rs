@@ -15,6 +15,7 @@ use super::interaction::{
 };
 use super::logout::{end_session_confirm, end_session_get, end_session_post, end_session_success};
 use super::session::current_session;
+use super::setup::{get_setup, post_setup, root};
 use super::state::{expires_in, random_token, AppState, Interaction, TTL_INTERACTION};
 use super::token::{revocation, token};
 
@@ -34,6 +35,8 @@ pub fn oidc_router() -> Router<AppState> {
         .route("/session/end/confirm", post(end_session_confirm))
         .route("/session/end/success", get(end_session_success))
         .route("/token/revocation", post(revocation))
+        .route("/", get(root))
+        .route("/setup", get(get_setup).post(post_setup))
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,14 +151,14 @@ async fn userinfo(State(state): State<AppState>, headers: axum::http::HeaderMap)
         )
             .into_response();
     };
-    let Some(user) = state.users.find_by_id(&record.account_id) else {
+    let Some(claims) = state.user_claims(&record.account_id) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"invalid_token"})),
         )
             .into_response();
     };
-    Json(user.claims()).into_response()
+    Json(claims).into_response()
 }
 
 fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {

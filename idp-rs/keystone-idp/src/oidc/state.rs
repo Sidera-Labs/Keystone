@@ -1,7 +1,9 @@
 //! OIDC runtime: config, keys, users, and provider state (persisted through
 //! `store::StateDb`). Secrets stay off HTTP `Config` Debug surface.
 
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use josekit::jwk::Jwk;
@@ -18,7 +20,7 @@ use super::store::{now_ms, Kind, StateDb, StoreResult};
 use crate::config::Config;
 use crate::keys::{public_jwks_document, KeyMaterial};
 use crate::throttle::Throttle;
-use crate::users::UserStore;
+use crate::users::{UserClaims, UserStore};
 
 pub const TTL_ACCESS: u64 = 3600;
 pub const TTL_ID: u64 = 3600;
@@ -136,7 +138,11 @@ pub struct LogoutRequest {
 pub struct OidcRuntime {
     pub config: Config,
     pub client: ClientConfig,
-    pub users: UserStore,
+    users: RwLock<UserStore>,
+    /// One-time code for first-run setup; `Some` only while there are no users.
+    setup_code: Mutex<Option<String>>,
+    /// Client addresses that count as "this machine" for first-run setup.
+    local_ips: Vec<IpAddr>,
     signing_jwk: Jwk,
     public_jwks: serde_json::Value,
     store: Mutex<StateDb>,
@@ -149,6 +155,7 @@ impl std::fmt::Debug for OidcRuntime {
             .field("issuer", &self.config.issuer)
             .field("client", &self.client)
             .field("users", &self.users)
+            .field("local_ips", &self.local_ips)
             .finish_non_exhaustive()
     }
 }
@@ -173,10 +180,14 @@ impl OidcRuntime {
             Jwk::from_bytes(serde_json::to_vec(&private_val).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         let public_jwks = public_jwks_document(&keys.jwks).map_err(|e| e.to_string())?;
+        let setup_code = users.is_empty().then(new_setup_code);
+        let local_ips = local_addresses(config.setup_trust_gateway);
         Ok(Self {
             config,
             client,
-            users,
+            users: RwLock::new(users),
+            setup_code: Mutex::new(setup_code),
+            local_ips,
             signing_jwk,
             public_jwks,
             store: Mutex::new(store),
@@ -192,6 +203,81 @@ impl OidcRuntime {
 
     pub fn public_jwks(&self) -> &serde_json::Value {
         &self.public_jwks
+    }
+
+    fn users(&self) -> std::sync::RwLockReadGuard<'_, UserStore> {
+        self.users.read().expect("users lock")
+    }
+
+    pub fn user_claims(&self, account_id: &str) -> Option<UserClaims> {
+        self.users().find_by_id(account_id).map(|u| u.claims())
+    }
+
+    /// Account id for a username/password pair. CPU-bound (bcrypt): call from
+    /// a blocking task.
+    pub fn verify_user(&self, username: &str, password: &str) -> Option<String> {
+        self.users()
+            .verify_user(username, password)
+            .map(|u| u.id.clone())
+    }
+
+    /// False until the first user exists (first-run setup, #6/#7).
+    pub fn is_configured(&self) -> bool {
+        !self.users().is_empty()
+    }
+
+    pub fn users_path(&self) -> PathBuf {
+        self.users().source_path.clone()
+    }
+
+    /// The live setup code, for the boot banner. None once configured.
+    pub fn setup_code(&self) -> Option<String> {
+        self.setup_code.lock().expect("setup lock").clone()
+    }
+
+    /// Constant-time check; spaces, dashes and case are ignored.
+    pub fn setup_code_matches(&self, provided: &str) -> bool {
+        let guard = self.setup_code.lock().expect("setup lock");
+        let Some(code) = guard.as_deref() else {
+            return false;
+        };
+        crate::cookies::tokens_match(&normalize_setup_code(code), &normalize_setup_code(provided))
+    }
+
+    /// Take the code if `provided` matches: only one submission can commit.
+    pub fn claim_setup_code(&self, provided: &str) -> Option<String> {
+        let mut guard = self.setup_code.lock().expect("setup lock");
+        let matches = guard.as_deref().is_some_and(|code| {
+            crate::cookies::tokens_match(
+                &normalize_setup_code(code),
+                &normalize_setup_code(provided),
+            )
+        });
+        if matches {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    /// Put a claimed code back after a failed write, so setup can be retried.
+    pub fn restore_setup_code(&self, code: String) {
+        let mut guard = self.setup_code.lock().expect("setup lock");
+        if guard.is_none() && !self.is_configured() {
+            *guard = Some(code);
+        }
+    }
+
+    /// Swap in the newly written users and retire the setup code for good.
+    pub fn finish_setup(&self, users: UserStore) {
+        *self.users.write().expect("users lock") = users;
+        *self.setup_code.lock().expect("setup lock") = None;
+    }
+
+    /// Whether a client address counts as this machine (loopback, plus the
+    /// container's gateway when `KEYSTONE_SETUP_TRUST_GATEWAY` is set).
+    pub fn is_local(&self, ip: Option<IpAddr>) -> bool {
+        ip.is_some_and(|ip| ip.is_loopback() || self.local_ips.contains(&ip))
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, StateDb> {
@@ -266,7 +352,7 @@ impl OidcRuntime {
             return None;
         }
         let session: Session = self.db().get(Kind::Session, id)?;
-        self.users.find_by_id(&session.account_id)?;
+        self.user_claims(&session.account_id)?;
         Some(session)
     }
 
@@ -446,11 +532,9 @@ impl OidcRuntime {
         client_id: &str,
         nonce: Option<&str>,
     ) -> Result<String, String> {
-        let user = self
-            .users
-            .find_by_id(account_id)
+        let claims = self
+            .user_claims(account_id)
             .ok_or_else(|| "unknown account".to_string())?;
-        let claims = user.claims();
 
         let mut payload = JwtPayload::new();
         payload.set_issuer(&self.config.issuer);
@@ -505,7 +589,95 @@ pub fn random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// 12 characters from an alphabet without look-alikes (no 0/O, 1/I/L),
+/// shown as XXXX-XXXX-XXXX: about 60 bits, behind a throttle.
+fn new_setup_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::thread_rng();
+    let chars: Vec<char> = (0..12)
+        .map(|_| ALPHABET[(rng.next_u32() as usize) % ALPHABET.len()] as char)
+        .collect();
+    chars
+        .chunks(4)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn normalize_setup_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Inside a container, traffic through a published port arrives from the
+/// network's gateway, never from 127.0.0.1. Compose publishes on the host's
+/// loopback only, so it opts in to treating that gateway as local.
+fn local_addresses(trust_gateway: bool) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    if trust_gateway {
+        if let Some(gw) = default_gateway() {
+            tracing::info!(%gw, "first-run setup also accepts the container gateway");
+            ips.push(IpAddr::V4(gw));
+        }
+    }
+    ips
+}
+
+#[cfg(target_os = "linux")]
+fn default_gateway() -> Option<std::net::Ipv4Addr> {
+    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_default_gateway(&routes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_gateway() -> Option<std::net::Ipv4Addr> {
+    None
+}
+
+/// `/proc/net/route`: the row with destination 00000000; gateway is
+/// little-endian hex.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_default_gateway(routes: &str) -> Option<std::net::Ipv4Addr> {
+    routes.lines().skip(1).find_map(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.get(1) != Some(&"00000000") {
+            return None;
+        }
+        let raw = u32::from_str_radix(cols.get(2)?, 16).ok()?;
+        Some(std::net::Ipv4Addr::from(raw.to_le_bytes()))
+    })
+}
+
 /// Expiry `secs` from now, in epoch milliseconds.
 pub fn expires_in(secs: u64) -> u64 {
     now_ms() + secs * 1000
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn setup_codes_are_grouped_and_unambiguous() {
+        let code = new_setup_code();
+        assert_eq!(code.len(), 14);
+        assert_eq!(code.matches('-').count(), 2);
+        assert!(!code.contains(['0', 'O', '1', 'I', 'L']));
+        assert_ne!(code, new_setup_code());
+        assert_eq!(normalize_setup_code(" abcd-efgh jkmn "), "ABCDEFGHJKMN");
+    }
+
+    #[test]
+    fn default_gateway_parses_proc_net_route() {
+        let routes = "Iface\tDestination\tGateway \tFlags\n\
+eth0\t00000000\t010012AC\t0003\n\
+eth0\t000012AC\t00000000\t0001\n";
+        assert_eq!(
+            parse_default_gateway(routes),
+            Some(std::net::Ipv4Addr::new(172, 18, 0, 1))
+        );
+        assert_eq!(parse_default_gateway("Iface\tDestination\n"), None);
+    }
 }

@@ -74,12 +74,17 @@ Set a unique secret, or KEYSTONE_DEV=1 for a labeled local-dev profile only."
 }
 
 /// Validate boot-time secrets from the environment. Call before binding a socket.
+///
+/// The demo password is optional (first run needs none, #7); a placeholder is
+/// still refused when one is set.
 pub fn assert_boot_secrets(
     demo_password: &str,
     client_secret: &str,
     dev: bool,
 ) -> Result<(), SecurityError> {
-    assert_demo_password(demo_password)?;
+    if !demo_password.is_empty() {
+        assert_demo_password(demo_password)?;
+    }
     assert_client_secret(client_secret, dev)?;
     Ok(())
 }
@@ -123,5 +128,6 @@ mod tests {
         assert!(assert_boot_secrets("ok-pass", "local-demo-secret", false).is_err());
         assert!(assert_boot_secrets("ok-pass", "local-demo-secret", true).is_ok());
         assert!(assert_boot_secrets("ok-pass", "unique-client-secret", false).is_ok());
+        assert!(assert_boot_secrets("", "unique-client-secret", false).is_ok());
     }
 }

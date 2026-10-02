@@ -22,10 +22,15 @@ pub fn issue_csrf_token() -> String {
 }
 
 pub fn csrf_cookie(token: &str, secure: bool) -> String {
+    csrf_cookie_at(token, "/interaction", secure)
+}
+
+/// The same cookie scoped to another form's path (first-run `/setup`).
+pub fn csrf_cookie_at(token: &str, path: &str, secure: bool) -> String {
     CookieSpec {
         name: CSRF_COOKIE,
         value: token,
-        path: "/interaction",
+        path,
         same_site: "Strict",
         max_age: MAX_AGE_SEC,
         secure,

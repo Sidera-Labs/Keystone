@@ -1,0 +1,260 @@
+//! First-run setup (#6/#7): with no users, the IdP stays up and serves a
+//! "create the first admin" form instead of refusing to boot.
+//!
+//! Two locks keep a stranger from claiming the IdP first: the request must
+//! come from this machine, and it must carry the one-time setup code the IdP
+//! printed to its log at boot. Wrong codes count against the login throttle.
+//! The code is consumed atomically when the admin is written, so two racing
+//! submissions cannot both create one; once a user exists, `/setup` is gone.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
+
+use axum::{
+    extract::{ConnectInfo, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    Extension, Form,
+};
+use serde::Deserialize;
+
+use super::interaction::{client_ip, html};
+use super::session::append_cookie;
+use super::state::AppState;
+use crate::csrf::{csrf_cookie_at, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
+use crate::user_cli::{add_user, read_users_file, write_users_file, Flags};
+use crate::users::load_users;
+use crate::views::{error_page, percent_encode, setup_done_page, setup_page};
+
+const NOT_LOCAL: &str = "First-run setup is only available from the machine Keystone runs on.";
+const DONE: &str = "Keystone is already set up.";
+
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// Where `/setup` may send the operator afterwards: only a login in progress.
+fn safe_return(value: Option<&str>) -> Option<String> {
+    let uid = value?.strip_prefix("/interaction/")?;
+    let ok = !uid.is_empty()
+        && uid.len() <= 64
+        && uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    ok.then(|| format!("/interaction/{uid}"))
+}
+
+/// Redirect target for an unconfigured IdP; keeps a login in progress.
+pub fn setup_redirect(return_to: Option<&str>) -> Response {
+    match safe_return(return_to) {
+        Some(r) => Redirect::to(&format!("/setup?return_to={}", percent_encode(&r))),
+        None => Redirect::to("/setup"),
+    }
+    .into_response()
+}
+
+fn peer_ip(state: &AppState, headers: &HeaderMap, peer: Peer) -> Option<IpAddr> {
+    client_ip(state, headers, peer).parse().ok()
+}
+
+fn form_response(
+    state: &AppState,
+    status: StatusCode,
+    return_to: Option<&str>,
+    error: Option<&str>,
+) -> Response {
+    let token = issue_csrf_token();
+    let mut res = html(status, setup_page(&token, return_to, error));
+    append_cookie(
+        &mut res,
+        &csrf_cookie_at(&token, "/setup", state.secure_cookies()),
+    );
+    res
+}
+
+/// Common gate: 404 once configured, 403 unless from this machine.
+fn gate(state: &AppState, headers: &HeaderMap, peer: Peer) -> Result<IpAddr, Box<Response>> {
+    if state.is_configured() {
+        return Err(Box::new(html(StatusCode::NOT_FOUND, error_page(DONE))));
+    }
+    match peer_ip(state, headers, peer) {
+        Some(ip) if state.is_local(Some(ip)) => Ok(ip),
+        _ => Err(Box::new(html(StatusCode::FORBIDDEN, error_page(NOT_LOCAL)))),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SetupQuery {
+    pub return_to: Option<String>,
+}
+
+pub async fn get_setup(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Query(q): Query<SetupQuery>,
+) -> Response {
+    if let Err(res) = gate(&state, &headers, peer) {
+        return *res;
+    }
+    let return_to = safe_return(q.return_to.as_deref());
+    form_response(&state, StatusCode::OK, return_to.as_deref(), None)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SetupForm {
+    pub csrf_token: String,
+    pub return_to: Option<String>,
+    pub setup_code: String,
+    pub username: String,
+    pub password: String,
+    pub confirm: String,
+}
+
+pub async fn post_setup(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Form(form): Form<SetupForm>,
+) -> Response {
+    let ip = match gate(&state, &headers, peer) {
+        Ok(ip) => ip,
+        Err(res) => return *res,
+    };
+    let return_to = safe_return(form.return_to.as_deref());
+    let retry = |status: StatusCode, error: &str| {
+        form_response(&state, status, return_to.as_deref(), Some(error))
+    };
+
+    if !csrf_token_matches(&read_csrf_cookie(&headers), &form.csrf_token) {
+        return retry(StatusCode::FORBIDDEN, "This form expired. Try again.");
+    }
+
+    let keys = vec![format!("setup:{ip}")];
+    let checked = state
+        .throttle
+        .lock()
+        .expect("throttle lock")
+        .check(&keys, Instant::now());
+    if let Err(retry_after) = checked {
+        let mut res = retry(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!(
+                "Too many wrong setup codes. Try again in {} minute(s).",
+                retry_after.div_ceil(60)
+            ),
+        );
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+        return res;
+    }
+    if !state.setup_code_matches(&form.setup_code) {
+        state
+            .throttle
+            .lock()
+            .expect("throttle lock")
+            .record_failure(&keys, Instant::now());
+        return retry(
+            StatusCode::UNAUTHORIZED,
+            "That setup code is not right. Copy it from the IdP's log.",
+        );
+    }
+
+    if form.password != form.confirm {
+        return retry(StatusCode::BAD_REQUEST, "The passwords do not match.");
+    }
+
+    // Validate and hash (bcrypt) off the async workers.
+    let path = state.users_path();
+    let (username, password) = (form.username.clone(), form.password.clone());
+    let read_path = path.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let existing = match read_users_file(&read_path) {
+            Ok(users) => users,
+            Err(_) if !read_path.exists() => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        add_user(existing, &username, &password, &Flags::default())
+    })
+    .await;
+    let users = match built {
+        Ok(Ok(users)) => users,
+        Ok(Err(msg)) => return retry(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => {
+            return retry(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Setup failed. Try again.",
+            )
+        }
+    };
+
+    // Commit: only one submission gets the code.
+    let Some(code) = state.claim_setup_code(&form.setup_code) else {
+        return html(StatusCode::NOT_FOUND, error_page(DONE));
+    };
+    let loaded = tokio::task::spawn_blocking(move || {
+        write_users_file(&path, &users)?;
+        load_users(&path, "").map_err(|e| e.message().to_string())
+    })
+    .await;
+    match loaded {
+        Ok(Ok(store)) => {
+            state.finish_setup(store);
+            state
+                .throttle
+                .lock()
+                .expect("throttle lock")
+                .reset(&keys, Instant::now());
+            tracing::info!(username = %form.username, "first admin created; setup closed");
+        }
+        other => {
+            state.restore_setup_code(code);
+            let detail = match other {
+                Ok(Err(msg)) => msg,
+                _ => "write failed".into(),
+            };
+            tracing::error!(%detail, "first-run setup could not write users");
+            return retry(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save the users file. Check the IdP's log.",
+            );
+        }
+    }
+
+    match return_to {
+        Some(r) => Redirect::to(&r).into_response(),
+        None => html(StatusCode::OK, setup_done_page(&form.username)),
+    }
+}
+
+/// `/` on an unconfigured IdP leads to setup; otherwise there is nothing here.
+pub async fn root(State(state): State<AppState>) -> Response {
+    if state.is_configured() {
+        StatusCode::NOT_FOUND.into_response()
+    } else {
+        setup_redirect(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_interaction_paths_are_returned_to() {
+        assert_eq!(
+            safe_return(Some("/interaction/abc-123")).as_deref(),
+            Some("/interaction/abc-123")
+        );
+        for bad in [
+            "https://evil.example/",
+            "//evil.example",
+            "/interaction/",
+            "/interaction/../token",
+            "/interaction/a/b",
+            "/interaction/a?x=1",
+            "/session/end",
+        ] {
+            assert_eq!(safe_return(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(safe_return(None), None);
+    }
+}

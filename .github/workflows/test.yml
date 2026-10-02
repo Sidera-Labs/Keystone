@@ -190,6 +190,13 @@ jobs:
           IDP_BIN: ${{ matrix.idp == 'rust' && format('{0}/idp-rs/target/debug/keystone-idp', github.workspace) || '' }}
         run: bash scripts/check-persistence.sh
 
+      # Rust only (the JS IdP has no setup mode). Own IdP on a spare port.
+      - name: First run creates the admin from the UI
+        if: matrix.idp == 'rust'
+        env:
+          IDP_BIN: ${{ github.workspace }}/idp-rs/target/debug/keystone-idp
+        run: bash scripts/check-first-run.sh
+
       # Last: it locks out this runner's IP for 15 minutes.
       - name: Login throttle locks out a brute-force run
         run: bash scripts/check-throttle.sh

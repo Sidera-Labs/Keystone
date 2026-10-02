@@ -15,6 +15,9 @@ pub struct Config {
     pub dev: bool,
     /// `KEYSTONE_TRUST_PROXY`: take the client address from `X-Forwarded-For`.
     pub trust_proxy: bool,
+    /// `KEYSTONE_SETUP_TRUST_GATEWAY`: first-run setup also accepts the
+    /// container's default gateway (compose publishes on host loopback only).
+    pub setup_trust_gateway: bool,
 }
 
 impl Config {
@@ -30,6 +33,7 @@ impl Config {
         let issuer = env::var("ISSUER").unwrap_or_else(|_| format!("http://localhost:{port}"));
         let dev = env_flag("KEYSTONE_DEV");
         let trust_proxy = env_flag("KEYSTONE_TRUST_PROXY");
+        let setup_trust_gateway = env_flag("KEYSTONE_SETUP_TRUST_GATEWAY");
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
@@ -41,6 +45,7 @@ impl Config {
             issuer,
             dev,
             trust_proxy,
+            setup_trust_gateway,
         })
     }
 }
@@ -67,6 +72,7 @@ mod tests {
             issuer: "http://localhost:3000".into(),
             dev: false,
             trust_proxy: false,
+            setup_trust_gateway: false,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.to_ascii_lowercase().contains("password"));

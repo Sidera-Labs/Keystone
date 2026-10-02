@@ -17,13 +17,17 @@ services:
       KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
       KEYSTONE_DEMO_PASSWORD: ${KEYSTONE_DEMO_PASSWORD:-}
       DATA_DIR: /data
-      USERS_FILE: /config/users.json
+      # Users live on the data volume. None yet means first-run setup: the log
+      # prints a setup code for http://localhost:3000/setup.
+      USERS_FILE: /data/users.json
+      # Setup is only served to this machine. Published-port traffic reaches
+      # the container from the network gateway, and the port above is bound
+      # to the host's 127.0.0.1 only, so the gateway is this machine here.
+      KEYSTONE_SETUP_TRUST_GATEWAY: "1"
     volumes:
       # Same volume, key files and uid as the JS IdP used, so an existing
       # install keeps its signing key across the switch.
       - keystone-data:/data
-      # Read at boot: `docker compose restart idp` after editing users.
-      - ./idp/config/users.json:/config/users.json:ro
     healthcheck:
       test: ["CMD", "/usr/local/bin/keystone-idp", "healthcheck"]
       interval: 10s

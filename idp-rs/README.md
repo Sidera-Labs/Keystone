@@ -16,6 +16,8 @@ Rust rewrite of the Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keys
 | `csrf` / `cookies` | Double-submit CSRF (`ks_csrf`) and cookie helpers |
 | `oidc::store` | Interactions, codes, tokens and sessions in SQLite at `DATA_DIR/keystone.db` (0600, WAL; JS `adapter.js`) |
 | `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`) |
+| `oidc::setup` | First-run `/setup`: no users → create the first admin (this machine + setup code from the log) |
+| `user_cli` | `keystone-idp user list\|add\|passwd\|remove` |
 | `http` | axum router; `/healthz` |
 | `views` | Login / error / sign-out HTML (port of `views.js`) |
 
@@ -65,6 +67,7 @@ Each `parity` row starts one IdP on `localhost:3000` and the unmodified demo app
 |--------|--------|
 | `scripts/oidc-walkthrough.sh` | discovery → `/auth` → CSRF-protected login → code → token → UserInfo |
 | `scripts/demo-e2e.sh` | openid-client with PKCE: sign in, SSO on a second sign-in, logout with confirmation, IdP session gone |
+| `scripts/check-first-run.sh` | Rust only: no users → setup code in the log → `/setup` creates the admin → they sign in |
 | `scripts/check-persistence.sh` | a signed-in session survives an IdP restart (own IdP on port 3100; `IDP_BIN` selects Rust) |
 | `scripts/check-throttle.sh` | brute-force lockout (429). Runs last: it locks the runner's IP |
 

@@ -121,7 +121,6 @@ pub fn login_page(uid: &str, csrf_token: &str, error: Option<&str>) -> String {
         <input id="password" name="password" type="password" autocomplete="current-password" required>
         <button type="submit">Sign in</button>
       </form>
-      <p class="muted">Set KEYSTONE_DEMO_PASSWORD in .env. Placeholder passwords such as changeme are refused. SAML is not in v1.</p>
     "#,
         uid = percent_encode(uid),
         csrf = escape_html(csrf_token),
@@ -156,6 +155,56 @@ pub fn logout_confirm_page(xsrf: &str, host: &str) -> String {
     layout("Sign out of Keystone", &body)
 }
 
+/// First-run "create the first admin" form (#6/#7). `return_to` is an
+/// already-validated local path the operator came from (a login in progress).
+pub fn setup_page(csrf_token: &str, return_to: Option<&str>, error: Option<&str>) -> String {
+    let error_html = error.map(error_html).unwrap_or_default();
+    let return_field = return_to
+        .map(|r| {
+            format!(
+                r#"<input type="hidden" name="return_to" value="{}">"#,
+                escape_html(r)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        r#"
+      <h1>Set up Keystone</h1>
+      <p>Keystone has no users yet. Create the first admin account.</p>
+      {error_html}
+      <form method="post" action="/setup">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        {return_field}
+        <label for="setup_code">Setup code</label>
+        <input id="setup_code" name="setup_code" autocomplete="one-time-code" spellcheck="false" required autofocus aria-describedby="setup_code_help">
+        <p id="setup_code_help" class="muted">Printed in the IdP's log when it started, for example by <code>docker compose logs idp</code>.</p>
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required aria-describedby="password_help">
+        <p id="password_help" class="muted">At least 12 characters.</p>
+        <label for="confirm">Confirm password</label>
+        <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="12" required>
+        <button type="submit">Create admin</button>
+      </form>
+    "#,
+        csrf = escape_html(csrf_token),
+    );
+    layout("Set up Keystone", &body)
+}
+
+/// Shown after setup when there is no sign-in to return to.
+pub fn setup_done_page(username: &str) -> String {
+    layout(
+        "Keystone is ready",
+        &format!(
+            "<h1>Keystone is ready</h1><p>Created the admin account <strong>{}</strong>. \
+Go back to your app and sign in.</p>",
+            escape_html(username)
+        ),
+    )
+}
+
 /// Post-logout landing page when the client gave no redirect
 /// (oidc-provider `postLogoutSuccessSource`).
 pub fn logout_success_page(client_name: Option<&str>) -> String {
@@ -182,7 +231,9 @@ mod tests {
         assert!(html.contains(r#"name="password""#));
         assert!(html.contains(r#"name="csrf_token" value="tok123""#));
         assert!(!html.to_lowercase().contains(r#"value="changeme""#));
-        assert!(html.to_lowercase().contains("changeme are refused"));
+        // #7: the page stands on its own; no pointers to env vars or docs.
+        assert!(!html.contains("KEYSTONE_DEMO_PASSWORD"));
+        assert!(!html.to_lowercase().contains("readme"));
         assert!(!html.contains("local-demo-secret"));
         assert!(!html.contains(r#"action="/logout""#));
     }
@@ -224,6 +275,22 @@ mod tests {
         let html = logout_success_page(Some("Keystone Demo App"));
         assert!(html.contains("Your sign-out with Keystone Demo App was successful."));
         assert!(logout_success_page(None).contains("Your sign-out was successful."));
+    }
+
+    #[test]
+    fn setup_page_escapes_and_never_prefills_secrets() {
+        let html = setup_page("t0k", Some(r#"/interaction/x"><b>"#), Some("<bad>"));
+        assert!(html.contains(r#"name="csrf_token" value="t0k""#));
+        assert!(html.contains("&lt;bad&gt;"));
+        assert!(!html.contains("<b>"));
+        assert!(html.contains(r#"autocomplete="new-password""#));
+        for field in ["setup_code", "password", "confirm"] {
+            assert!(
+                !html.contains(&format!(r#"name="{field}" value="#)),
+                "{field} prefilled"
+            );
+        }
+        assert!(setup_done_page("<ann>").contains("&lt;ann&gt;"));
     }
 
     #[test]

@@ -99,10 +99,10 @@ fn dispatch(args: &[String], path: &Path) -> Result<Option<String>, CliError> {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Flags {
-    email: Option<String>,
-    name: Option<String>,
-    email_verified: bool,
+pub(crate) struct Flags {
+    pub(crate) email: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) email_verified: bool,
 }
 
 impl Flags {
@@ -266,7 +266,7 @@ fn user_id(username: &str) -> String {
     id
 }
 
-fn add_user(
+pub(crate) fn add_user(
     mut users: Users,
     username: &str,
     password: &str,

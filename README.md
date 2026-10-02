@@ -24,17 +24,28 @@ Compose publishes **loopback only**: `127.0.0.1:3000` (IdP) and `127.0.0.1:8080`
 
 ```bash
 cp .env.example .env
-# set KEYSTONE_DEMO_PASSWORD to something that is not changeme/password/admin
 # optional: override DEMO_CLIENT_SECRET before anything other than this personal lab
 docker compose up --build
 ```
 
-Then open:
+Then open the demo app at http://localhost:8080/ and click **Log in**.
 
-- IdP discovery: http://127.0.0.1:3000/.well-known/openid-configuration
-- Demo app: http://127.0.0.1:8080/
+**First run.** With no users yet, the IdP sends you to a **Set up Keystone**
+page to create the first admin (username, password, confirm). It asks for a
+one-time setup code that the IdP prints when it starts:
 
-Sign in as username `michael` with the password you set in `KEYSTONE_DEMO_PASSWORD`. The IdP **will not boot** (and will not issue codes) if that value is missing or on the denylist (`changeme`, `password`, `admin`, …). The login page does not pre-fill a password.
+```
+docker compose logs idp
+  Keystone has no users yet.
+  Open http://localhost:3000/setup from this machine and enter setup code: ABCD-EFGH-JKMN
+```
+
+The page is only served to this machine, and the code changes on every
+restart until the first admin exists; then `/setup` is gone for good. After
+that you are back at the sign-in you started, and every later sign-in is just
+username and password. The login page never pre-fills credentials.
+
+IdP discovery: http://localhost:3000/.well-known/openid-configuration
 
 `KEYSTONE_DEV=1` (default compose) is the labeled local-dev profile: it allows the shipped `local-demo-secret` client secret. Unset `KEYSTONE_DEV` and set a unique `DEMO_CLIENT_SECRET` before anything other than a personal lab. Secrets are not in git. Signing/cookie keys stay on the `keystone-data` volume.
 
@@ -50,8 +61,14 @@ image keeps its old ownership and the IdP will fail to write its keys --
 `keystone-data` volume. It reads the same `jwks.json` and `cookie-keys.txt`,
 so the signing key, and every token signed with it, stays valid. It does not
 read the JS `state.db`, so everyone signs in once more after the switch.
-`users.json` is now mounted from `idp/config/` instead of copied into the
-image: after `npm run user ...`, a `docker compose restart idp` picks it up.
+Users now live on the volume (`/data/users.json`) rather than in the image, so
+the first start after upgrading opens first-run setup. To bring over an
+existing `idp/config/users.json` instead, copy it in before the first sign-in:
+
+```bash
+docker compose exec -T idp sh -c 'cat > /data/users.json && chmod 600 /data/users.json' < idp/config/users.json
+docker compose restart idp
+```
 
 Compose no longer maps `localhost` into the containers. The browser reaches the
 IdP at the published `http://localhost:3000` while the demo app reaches it over
@@ -76,6 +93,10 @@ cargo run -q -p keystone-idp -- user passwd ann
 cargo run -q -p keystone-idp -- user remove ann
 docker compose restart idp   # the IdP reads users.json at boot
 ```
+
+Under compose the users file is on the data volume, so run the CLI in the
+container instead: `docker compose exec idp keystone-idp user add ann`, then
+`docker compose restart idp`.
 
 The same commands work as `npm run user ...` in `idp/` (the JS CLI) until it
 is retired; both write the same file format and bcrypt hashes either IdP
@@ -301,6 +322,7 @@ What v1 does and does not defend against, so the gaps are on the record:
 | Username enumeration | Every attempt pays the same bcrypt cost, so a miss and a hit are indistinguishable by timing |
 | Login CSRF | Double-submit token in a `SameSite=Strict` cookie, compared in constant time |
 | Placeholder credentials | Refused at boot -- including a `password_hash` a user file supplies for a denylisted password |
+| First-run setup | Served only to this machine (loopback, or the container gateway under compose) and only with the one-time code from the IdP log; wrong codes are throttled; closed once the first admin exists |
 | Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
 | Container | Runs as unprivileged uid 1000; Rust built `--locked` from `Cargo.lock`, Node dependencies from a lockfile with `--ignore-scripts` |
 | Provider state | SQLite on the data volume at mode 0600; survives a restart |

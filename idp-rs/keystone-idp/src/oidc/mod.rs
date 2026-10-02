@@ -6,6 +6,7 @@ mod interaction;
 mod logout;
 mod routes;
 mod session;
+mod setup;
 mod state;
 mod store;
 mod token;
@@ -58,6 +59,7 @@ mod parity_tests {
             issuer: "http://127.0.0.1:3000".into(),
             dev: true,
             trust_proxy: false,
+            setup_trust_gateway: false,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -72,6 +74,8 @@ mod parity_tests {
     struct Browser {
         state: AppState,
         jar: BTreeMap<String, String>,
+        /// Client address the IdP sees (loopback unless a test says otherwise).
+        peer: std::net::SocketAddr,
     }
 
     impl Browser {
@@ -79,6 +83,7 @@ mod parity_tests {
             Self {
                 state: state.clone(),
                 jar: BTreeMap::new(),
+                peer: "127.0.0.1:50000".parse().unwrap(),
             }
         }
 
@@ -94,6 +99,7 @@ mod parity_tests {
             } else {
                 req.header(header::COOKIE, cookie)
             };
+            let req = req.extension(axum::extract::ConnectInfo(self.peer));
             let res = crate::http::app(self.state.clone())
                 .oneshot(req.body(body).unwrap())
                 .await
@@ -309,10 +315,12 @@ mod parity_tests {
         let mut tab1 = Browser {
             state: state.clone(),
             jar: browser.jar.clone(),
+            peer: browser.peer,
         };
         let mut tab2 = Browser {
             state: state.clone(),
             jar: browser.jar.clone(),
+            peer: browser.peer,
         };
         let (r1, r2) = tokio::join!(
             tab1.submit(&uid, &csrf, "michael", PASSWORD),
@@ -1078,5 +1086,227 @@ mod parity_tests {
             )
             .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // ---- #6/#7: first-run setup ----
+
+    /// A runtime with no users.json at all.
+    fn unconfigured_state() -> AppState {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        std::env::remove_var("COOKIE_KEYS");
+        let keys = load_key_material(dir.path()).unwrap();
+        let users = load_users(&dir.path().join("users.json"), "").unwrap();
+        let config = crate::config::Config {
+            port: 3000,
+            issuer: "http://127.0.0.1:3000".into(),
+            dev: true,
+            trust_proxy: false,
+            setup_trust_gateway: false,
+        };
+        let client = ClientConfig {
+            client_id: "keystone-demo".into(),
+            client_secret: "ci-test-client-secret".into(),
+            redirect_uri: "http://localhost:8080/callback".into(),
+            post_logout_uri: "http://localhost:8080/".into(),
+        };
+        let store = StateDb::in_memory().unwrap();
+        Arc::new(OidcRuntime::new(config, keys, users, client, store).unwrap())
+    }
+
+    const ADMIN_PW: &str = "first-admin-password";
+
+    impl Browser {
+        /// GET /setup → its CSRF token.
+        async fn setup_page(&mut self, uri: &str) -> String {
+            let res = self.get(uri).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            csrf_from(&body_text(res).await)
+        }
+
+        async fn submit_setup(&mut self, fields: &str) -> Response {
+            self.post_form("/setup", fields).await
+        }
+    }
+
+    fn setup_fields(csrf: &str, code: &str, user: &str, pw: &str, confirm: &str) -> String {
+        format!(
+            "csrf_token={csrf}&setup_code={code}&username={user}&password={pw}&confirm={confirm}"
+        )
+    }
+
+    #[tokio::test]
+    async fn first_run_creates_the_admin_and_resumes_the_sign_in() {
+        let state = unconfigured_state();
+        let code = state.setup_code().expect("a code while unconfigured");
+        let mut browser = Browser::new(&state);
+
+        // A sign-in started from the app lands on setup, remembering where it was.
+        let uid = browser.start(AUTH).await;
+        let res = browser.get(&format!("/interaction/{uid}")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let setup_url = location(&res);
+        assert_eq!(
+            setup_url,
+            format!("/setup?return_to=%2Finteraction%2F{uid}")
+        );
+
+        let csrf = browser.setup_page(&setup_url).await;
+        let fields = setup_fields(&csrf, &code.to_lowercase(), "ann", ADMIN_PW, ADMIN_PW);
+        let res = browser
+            .submit_setup(&format!("{fields}&return_to=/interaction/{uid}"))
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), format!("/interaction/{uid}"));
+
+        // Setup is closed, and the new admin can finish the original sign-in.
+        assert!(state.is_configured());
+        assert!(state.setup_code().is_none());
+        assert_eq!(browser.get("/setup").await.status(), StatusCode::NOT_FOUND);
+        let csrf = browser.login_page(&uid).await;
+        let res = browser.submit(&uid, &csrf, "ann", ADMIN_PW).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert!(location(&res).contains("code="));
+
+        // Written to disk with a real hash, so it survives a restart.
+        let saved = std::fs::read_to_string(state.users_path()).unwrap();
+        assert!(saved.contains(r#""username": "ann""#) && saved.contains("$2b$"));
+        assert!(!saved.contains(ADMIN_PW));
+    }
+
+    #[tokio::test]
+    async fn setup_is_refused_from_other_machines() {
+        let state = unconfigured_state();
+        let code = state.setup_code().unwrap();
+        let mut remote = Browser::new(&state);
+        remote.peer = "10.0.0.5:40000".parse().unwrap();
+        let res = remote.get("/setup").await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(set_cookies(&res).is_empty());
+        remote.jar.insert("ks_csrf".into(), "x".into());
+        let res = remote
+            .submit_setup(&setup_fields("x", &code, "ann", ADMIN_PW, ADMIN_PW))
+            .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "even with the right code"
+        );
+        assert!(!state.is_configured());
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_bad_input_without_burning_the_code() {
+        let state = unconfigured_state();
+        let code = state.setup_code().unwrap();
+        let mut browser = Browser::new(&state);
+        browser.setup_page("/setup").await; // sets the CSRF cookie
+
+        let res = browser
+            .submit_setup(&setup_fields("forged", &code, "ann", ADMIN_PW, ADMIN_PW))
+            .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let csrf = csrf_from(&body_text(res).await);
+        assert_ne!(csrf, "forged");
+
+        let res = browser
+            .submit_setup(&setup_fields(
+                &csrf,
+                &code,
+                "ann",
+                ADMIN_PW,
+                "something-else-1",
+            ))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let html = body_text(res).await;
+        assert!(html.contains("do not match"));
+        assert!(!html.contains(ADMIN_PW), "never echoes a password back");
+
+        let csrf = csrf_from(&html);
+        let res = browser
+            .submit_setup(&setup_fields(&csrf, &code, "ann", "short", "short"))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let csrf = csrf_from(&body_text(res).await);
+        let res = browser
+            .submit_setup(&setup_fields(&csrf, &code, "ann", "changeme", "changeme"))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let csrf = csrf_from(&body_text(res).await);
+        let res = browser
+            .submit_setup(&setup_fields(&csrf, &code, "-bad-", ADMIN_PW, ADMIN_PW))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // The code still works after all that; an off-site return_to is ignored.
+        let csrf = csrf_from(&body_text(res).await);
+        let fields = setup_fields(&csrf, &code, "ann", ADMIN_PW, ADMIN_PW);
+        let res = browser
+            .submit_setup(&format!("{fields}&return_to=https://evil.example/"))
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(body_text(res).await.contains("Keystone is ready"));
+    }
+
+    #[tokio::test]
+    async fn wrong_setup_codes_lock_out() {
+        let state = unconfigured_state();
+        let mut browser = Browser::new(&state);
+        let mut csrf = browser.setup_page("/setup").await;
+        for _ in 0..5 {
+            let res = browser
+                .submit_setup(&setup_fields(
+                    &csrf,
+                    "AAAA-AAAA-AAAA",
+                    "ann",
+                    ADMIN_PW,
+                    ADMIN_PW,
+                ))
+                .await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            csrf = csrf_from(&body_text(res).await);
+        }
+        let code = state.setup_code().unwrap();
+        let res = browser
+            .submit_setup(&setup_fields(&csrf, &code, "ann", ADMIN_PW, ADMIN_PW))
+            .await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(res.headers().contains_key(header::RETRY_AFTER));
+        assert!(!state.is_configured());
+    }
+
+    #[tokio::test]
+    async fn root_points_to_setup_only_until_configured() {
+        let state = unconfigured_state();
+        let mut browser = Browser::new(&state);
+        let res = browser.get("/").await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "/setup");
+
+        let configured = test_state();
+        assert!(configured.setup_code().is_none());
+        let mut browser = Browser::new(&configured);
+        assert_eq!(browser.get("/").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(browser.get("/setup").await.status(), StatusCode::NOT_FOUND);
+        let res = browser.post_form("/setup", "setup_code=x").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_claimed_code_is_single_use() {
+        let state = unconfigured_state();
+        let code = state.setup_code().unwrap();
+        assert!(state.claim_setup_code("wrong").is_none());
+        let claimed = state.claim_setup_code(&code).unwrap();
+        assert!(
+            state.claim_setup_code(&code).is_none(),
+            "second claim loses"
+        );
+        state.restore_setup_code(claimed);
+        assert!(
+            state.setup_code_matches(&code),
+            "restored after a failed write"
+        );
     }
 }
