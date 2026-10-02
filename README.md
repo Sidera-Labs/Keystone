@@ -68,12 +68,18 @@ hand -- it generates the bcrypt hash, rejects placeholder and short passwords,
 and writes atomically.
 
 ```bash
-cd idp
-npm run user list
-npm run user add ann --email ann@example.com --name "Ann Example" --email-verified
-npm run user passwd ann
-npm run user remove ann
+cd idp-rs
+export USERS_FILE=../idp/config/users.json
+cargo run -q -p keystone-idp -- user list
+cargo run -q -p keystone-idp -- user add ann --email ann@example.com --name "Ann Example" --email-verified
+cargo run -q -p keystone-idp -- user passwd ann
+cargo run -q -p keystone-idp -- user remove ann
+docker compose restart idp   # the IdP reads users.json at boot
 ```
+
+The same commands work as `npm run user ...` in `idp/` (the JS CLI) until it
+is retired; both write the same file format and bcrypt hashes either IdP
+accepts.
 
 The password is prompted for with echo off, or taken from
 `KEYSTONE_NEW_PASSWORD` when stdin is not a terminal. It is never passed as an

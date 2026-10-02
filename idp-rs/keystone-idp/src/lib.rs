@@ -8,6 +8,7 @@ pub mod keys;
 pub mod oidc;
 pub mod security;
 pub mod throttle;
+pub mod user_cli;
 pub mod users;
 pub mod views;
 

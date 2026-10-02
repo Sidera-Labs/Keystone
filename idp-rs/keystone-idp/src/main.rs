@@ -13,6 +13,11 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         return healthcheck();
     }
+    // `keystone-idp user …`: manage users.json; needs none of the server's secrets.
+    if std::env::args().nth(1).as_deref() == Some("user") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return keystone_idp::user_cli::run(&args);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))

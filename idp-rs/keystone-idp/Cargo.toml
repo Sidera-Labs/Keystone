@@ -14,7 +14,8 @@ tower-http = { version = "0.6", features = ["trace"] }
 
 # Config / JSON
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: the user CLI rewrites users.json without reordering fields.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 # Observability (no secrets in logs — callers must scrub)
 tracing = "0.1"
@@ -29,6 +30,8 @@ bcrypt = "0.16"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 subtle = "2"
+# No-echo password prompt for `keystone-idp user add|passwd`.
+rpassword = "7"
 
 # Provider state on the data volume (JS adapter.js parity). Bundled SQLite:
 # no system library to match, like node:sqlite being built into Node.
