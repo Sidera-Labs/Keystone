@@ -184,6 +184,12 @@ jobs:
       - name: Demo app sign-in, SSO, logout
         run: bash scripts/demo-e2e.sh
 
+      # Manages its own IdP on a spare port, so it does not disturb the one above.
+      - name: A signed-in session survives an IdP restart
+        env:
+          IDP_BIN: ${{ matrix.idp == 'rust' && format('{0}/idp-rs/target/debug/keystone-idp', github.workspace) || '' }}
+        run: bash scripts/check-persistence.sh
+
       # Last: it locks out this runner's IP for 15 minutes.
       - name: Login throttle locks out a brute-force run
         run: bash scripts/check-throttle.sh

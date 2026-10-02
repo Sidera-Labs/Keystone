@@ -14,6 +14,7 @@ Rust rewrite of the Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keys
 | `users` | `users.json` load + bcrypt verify (constant work on unknown users) |
 | `oidc` | Discovery, auth-code flow, token, UserInfo, JWKS, interaction login, IdP session (`ks_session`), `/session/end`, `/token/revocation` |
 | `csrf` / `cookies` | Double-submit CSRF (`ks_csrf`) and cookie helpers |
+| `oidc::store` | Interactions, codes, tokens and sessions in SQLite at `DATA_DIR/keystone.db` (0600, WAL; JS `adapter.js`) |
 | `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`) |
 | `http` | axum router; `/healthz` |
 | `views` | Login / error / sign-out HTML (port of `views.js`) |
@@ -64,13 +65,13 @@ Each `parity` row starts one IdP on `localhost:3000` and the unmodified demo app
 |--------|--------|
 | `scripts/oidc-walkthrough.sh` | discovery → `/auth` → CSRF-protected login → code → token → UserInfo |
 | `scripts/demo-e2e.sh` | openid-client with PKCE: sign in, SSO on a second sign-in, logout with confirmation, IdP session gone |
+| `scripts/check-persistence.sh` | a signed-in session survives an IdP restart (own IdP on port 3100; `IDP_BIN` selects Rust) |
 | `scripts/check-throttle.sh` | brute-force lockout (429). Runs last: it locks the runner's IP |
 
 The scripts only speak HTTP, so they cannot tell the implementations apart; a behavior difference shows up as one row failing.
 
 **A slice is "parity green" when** its PR adds or extends a script (or an assertion in one) for the behavior it ports, and both `parity` rows pass. Rust unit and HTTP tests in `cargo test` cover the detail that black-box scripts can't reach (rejection paths, cookie attributes, races).
 
-Not covered yet: `scripts/check-persistence.sh` (a session survives an IdP restart) runs against JS only, in the `integration` job. Rust keeps state in memory until that is ported ([#40](https://github.com/Sidera-Labs/Keystone/issues/40)).
 
 ### Run locally
 

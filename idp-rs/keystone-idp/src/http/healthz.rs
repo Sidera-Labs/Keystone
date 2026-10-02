@@ -31,7 +31,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthzBody> {
 mod tests {
     use super::*;
     use crate::keys::load_key_material;
-    use crate::oidc::{ClientConfig, OidcRuntime};
+    use crate::oidc::{ClientConfig, OidcRuntime, StateDb};
     use crate::users::load_users;
     use axum::{
         body::Body,
@@ -60,7 +60,9 @@ mod tests {
         };
         let mut client = ClientConfig::from_env();
         client.client_secret = "ci-test-client-secret".into();
-        let state = Arc::new(OidcRuntime::new(config, keys, users, client).unwrap());
+        let state = Arc::new(
+            OidcRuntime::new(config, keys, users, client, StateDb::in_memory().unwrap()).unwrap(),
+        );
         let app = crate::http::app(state);
         let response = app
             .oneshot(

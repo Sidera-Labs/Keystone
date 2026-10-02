@@ -7,10 +7,12 @@ mod logout;
 mod routes;
 mod session;
 mod state;
+mod store;
 mod token;
 
 pub use routes::oidc_router;
 pub use state::{AppState, ClientConfig, OidcRuntime};
+pub use store::StateDb;
 
 #[cfg(test)]
 mod parity_tests {
@@ -37,14 +39,19 @@ mod parity_tests {
         let dir = tempfile::tempdir().unwrap();
         // leak dir for test lifetime
         let dir = Box::leak(Box::new(dir));
-        let users_path = dir.path().join("users.json");
+        state_in(dir.path(), StateDb::in_memory().unwrap())
+    }
+
+    /// Runtime over `dir` (keys + users.json there); `store` decides persistence.
+    fn state_in(dir: &std::path::Path, store: StateDb) -> AppState {
+        let users_path = dir.join("users.json");
         std::fs::write(
             &users_path,
             r#"[{"id":"usr_michael","username":"michael","email":"michael@keystone.local","name":"Michael Richins","email_verified":true}]"#,
         )
         .unwrap();
         std::env::remove_var("COOKIE_KEYS");
-        let keys = load_key_material(dir.path()).unwrap();
+        let keys = load_key_material(dir).unwrap();
         let users = load_users(&users_path, PASSWORD).unwrap();
         let config = crate::config::Config {
             port: 3000,
@@ -58,7 +65,7 @@ mod parity_tests {
             redirect_uri: "http://localhost:8080/callback".into(),
             post_logout_uri: "http://localhost:8080/".into(),
         };
-        Arc::new(OidcRuntime::new(config, keys, users, client).unwrap())
+        Arc::new(OidcRuntime::new(config, keys, users, client, store).unwrap())
     }
 
     /// A browser: one cookie jar, ignoring Path (every test cookie is for this IdP).
@@ -966,5 +973,33 @@ mod parity_tests {
         state.destroy_session(&s.id);
         assert!(!state.issue_access_token(token_for(&s.id, "keystone-demo", "late")));
         assert!(state.get_access_token("late").is_none());
+    }
+
+    // ---- #40: state survives a restart ----
+
+    #[tokio::test]
+    async fn session_and_tokens_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("keystone.db");
+
+        let before = state_in(dir.path(), StateDb::open(&db_path).unwrap());
+        let mut browser = Browser::new(&before);
+        let access = browser.access_token_for_new_sign_in().await;
+        let uid = browser.start(&format!("{AUTH}&prompt=login")).await;
+        drop(before);
+
+        // "Restart": a new runtime over the same data dir, same cookie jar.
+        let after = state_in(dir.path(), StateDb::open(&db_path).unwrap());
+        browser.state = after.clone();
+        assert_eq!(browser.userinfo_status(&access).await, StatusCode::OK);
+        let res = browser.get(AUTH).await;
+        assert!(
+            location(&res).contains("code="),
+            "still signed in after restart"
+        );
+        // An interaction started before the restart can still be finished.
+        let csrf = browser.login_page(&uid).await;
+        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
     }
 }

@@ -134,8 +134,8 @@ not by port, so the two stacks' sign-ins stay apart. It reads the same
 and keeps its own signing keys on the `keystone-rs-data` volume. Plain
 `docker compose up` is unchanged.
 
-Not at parity yet: Rust keeps sessions and tokens in memory, so a restart
-signs everyone out ([#40](https://github.com/Sidera-Labs/Keystone/issues/40)).
+Like the JS IdP, it keeps sessions and tokens in SQLite on its data volume
+(`keystone.db`, mode 0600), so a restart does not sign anyone out.
 
 ## Run without Docker
 

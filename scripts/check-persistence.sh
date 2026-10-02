@@ -2,7 +2,8 @@
 # Regression check: a signed-in session must survive an IdP restart.
 #
 # Runs its own IdP on a spare port with a scratch data dir, so it does not
-# disturb an instance another check is using.
+# disturb an instance another check is using. The JS IdP by default; set
+# IDP_BIN to an IdP executable (e.g. the Rust build) to check that instead.
 set -euo pipefail
 
 PORT="${PERSISTENCE_PORT:-3100}"
@@ -41,8 +42,14 @@ start_idp() {
   # Start node as a simple command so $! is the server's own pid. Wrapping it
   # in `cd x && node ...` makes $! the subshell's, and killing that leaves the
   # server orphaned but still listening.
-  ISSUER="$ISSUER" PORT="$PORT" DATA_DIR="$DATA_DIR" \
-    node "$ROOT/idp/src/index.js" > "$DATA_DIR/idp.log" 2>&1 &
+  if [[ -n "${IDP_BIN:-}" ]]; then
+    ISSUER="$ISSUER" PORT="$PORT" DATA_DIR="$DATA_DIR" \
+      USERS_FILE="${USERS_FILE:-$ROOT/idp/config/users.json}" \
+      "$IDP_BIN" > "$DATA_DIR/idp.log" 2>&1 &
+  else
+    ISSUER="$ISSUER" PORT="$PORT" DATA_DIR="$DATA_DIR" \
+      node "$ROOT/idp/src/index.js" > "$DATA_DIR/idp.log" 2>&1 &
+  fi
   PID="$!"
   for _ in $(seq 1 30); do
     if curl -fsS "$ISSUER/healthz" > /dev/null 2>&1; then return 0; fi

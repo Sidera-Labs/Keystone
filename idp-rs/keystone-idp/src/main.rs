@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use keystone_idp::keys::{data_dir, load_key_material};
-use keystone_idp::oidc::{ClientConfig, OidcRuntime};
+use keystone_idp::oidc::{ClientConfig, OidcRuntime, StateDb};
 use keystone_idp::users::{load_users, users_file_path};
 use keystone_idp::{app, Config};
 use tracing_subscriber::EnvFilter;
@@ -54,8 +54,20 @@ fn main() -> ExitCode {
         "local users loaded (hashes only; off HTTP Config Debug)"
     );
 
+    // Sessions, codes and tokens live beside the keys, so a restart does not
+    // sign everyone out.
+    let state_path = data_dir().join("keystone.db");
+    let store = match StateDb::open(&state_path) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("keystone-idp state store failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    tracing::info!(path = %state_path.display(), "provider state store ready");
+
     let client = ClientConfig::from_env();
-    let runtime = match OidcRuntime::new(config, keys, users, client) {
+    let runtime = match OidcRuntime::new(config, keys, users, client, store) {
         Ok(rt) => Arc::new(rt),
         Err(err) => {
             eprintln!("keystone-idp oidc init failed: {err}");
@@ -82,6 +94,17 @@ async fn run(state: Arc<OidcRuntime>) -> Result<(), Box<dyn std::error::Error>> 
         "keystone-idp (rust) listening; JS idp/ remains compose default"
     );
 
+    // Expired rows are already misses on read; this keeps the file small.
+    let pruner = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10 * 60));
+        loop {
+            tick.tick().await;
+            let removed = pruner.prune_expired();
+            tracing::debug!(removed, "pruned expired provider state");
+        }
+    });
+
     // Peer address feeds the login throttle's per-IP key.
     let service = app(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service)
@@ -90,8 +113,26 @@ async fn run(state: Arc<OidcRuntime>) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// Ctrl-C, or SIGTERM from `docker stop` / an orchestrator.
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 /// GET /healthz on this container's own port; exit 0 only on HTTP 200.
