@@ -64,6 +64,16 @@ start_sign_in() {
   follow_idp "$auth"
 }
 
+# Wait for both from this side, so a stack that is still starting is not
+# reported as a failed sign-in.
+for url in "${ISSUER%/}/healthz" "${DEMO_URL%/}/healthz"; do
+  for _ in $(seq 1 30); do
+    curl -fsS "$url" > /dev/null 2>&1 && break
+    sleep 1
+  done
+  curl -fsS "$url" > /dev/null 2>&1 || fail "$url is not answering"
+done
+
 echo "== Sign in through the demo app"
 next="$(start_sign_in)"
 [[ "$next" == */interaction/* ]] || fail "expected the login page, got: $next"

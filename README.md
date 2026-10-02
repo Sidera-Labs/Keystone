@@ -2,7 +2,7 @@
 
 Self-hosted identity provider for your own SSO.
 
-Keystone v1 is a local OpenID Connect (OIDC) authorization server. It stores users on this machine, shows a login page, and issues tokens for a bundled demo app. It is not a toolkit for attacking or probing other identity providers.
+Keystone v1 is a local OpenID Connect (OIDC) authorization server, written in Rust ([`idp-rs/`](idp-rs/README.md)). The original JavaScript IdP in `idp/` is still in the repo as a fallback until it is retired. It stores users on this machine, shows a login page, and issues tokens for a bundled demo app. It is not a toolkit for attacking or probing other identity providers.
 
 SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak OIDC.
 
@@ -10,12 +10,12 @@ SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak O
 
 - Local username/password users (`idp/config/users.json`)
 - OIDC discovery, authorization-code flow, ID token, and UserInfo
-- Signing keys generated at runtime with [`jose`](https://github.com/panva/jose) and served as JWKS
-- Protocol implementation via [`oidc-provider`](https://github.com/panva/node-oidc-provider) (no hand-rolled JWT crypto)
+- Signing keys generated at first boot and served as JWKS; JWT signing via [`josekit`](https://crates.io/crates/josekit) (no hand-rolled JWT crypto)
+- Single sign-on across sign-ins, RP-initiated logout with confirmation, and token revocation
 - Demo relying party that logs in, shows verified claims, and has **Log out** (RP session + IdP end-session)
 - Brute-force throttle on the login form, CSRF-protected sign-in, and constant-time credential checks
-- Durable state: sessions, grants, codes and tokens in SQLite on the data volume, so a restart does not sign everyone out
-- `npm run user` to add users and set passwords without hand-editing JSON
+- Durable state: sessions, codes and tokens in SQLite on the data volume, so a restart does not sign everyone out
+- `npm run user` (in `idp/`) to add users and set passwords without hand-editing JSON
 - Optional HTTPS profile behind Caddy
 
 ## Run with Docker Compose
@@ -40,10 +40,18 @@ Sign in as username `michael` with the password you set in `KEYSTONE_DEMO_PASSWO
 
 Stop with Ctrl+C, or `docker compose down`. Add `-v` only if you also want to wipe generated keys.
 
-The containers run as the unprivileged `node` user, and `/data` is created
-owned by that user so the `keystone-data` volume inherits it. A volume created
-by an older root-running image keeps its old ownership and the IdP will fail to
-write its keys -- `docker compose down -v` once to recreate it.
+The containers run as unprivileged uid 1000 (`keystone` in the Rust IdP
+image, `node` in the others), and `/data` is created owned by that user so the
+`keystone-data` volume inherits it. A volume created by an older root-running
+image keeps its old ownership and the IdP will fail to write its keys --
+`docker compose down -v` once to recreate it.
+
+**Upgrading from the JS IdP:** the Rust IdP takes over the existing
+`keystone-data` volume. It reads the same `jwks.json` and `cookie-keys.txt`,
+so the signing key, and every token signed with it, stays valid. It does not
+read the JS `state.db`, so everyone signs in once more after the switch.
+`users.json` is now mounted from `idp/config/` instead of copied into the
+image: after `npm run user ...`, a `docker compose restart idp` picks it up.
 
 Compose no longer maps `localhost` into the containers. The browser reaches the
 IdP at the published `http://localhost:3000` while the demo app reaches it over
@@ -84,15 +92,15 @@ compose), all at mode 0600:
 | --- | --- |
 | `jwks.json` | Signing key |
 | `cookie-keys.txt` | Cookie signing keys |
-| `state.db` | Sessions, grants, authorization codes, tokens |
+| `keystone.db` (+ `-wal`, `-shm`) | Sessions, interactions, authorization codes, tokens |
+| `state.db` | The JS IdP's state, if it ever ran on this volume; unused by Rust |
 
-`state.db` is SQLite via the built-in `node:sqlite` module, so there is no
-dependency and no native build -- the images install with `--ignore-scripts`.
-Node prints an `ExperimentalWarning` for it on 22; the module is stable from
-Node 24. Expired rows are pruned every 10 minutes and ignored on read.
+`keystone.db` is SQLite (bundled into the binary, so there is no system
+library to match) in WAL mode. Expired rows are pruned every 10 minutes and
+ignored on read.
 
-Login-throttle counters are still per-process and are not in `state.db`, so a
-restart forgives them and a second instance would not share them.
+Login-throttle counters are still per-process and are not in `keystone.db`,
+so a restart forgives them and a second instance would not share them.
 
 ## Optional HTTPS
 
@@ -114,32 +122,29 @@ and client address from `X-Forwarded-*`. Only set it when something really is
 in front: otherwise a client can spoof its own address and hand itself a fresh
 login-throttle bucket per request.
 
-## Rust IdP (preview, dual-run)
+## JS IdP (fallback)
 
-A Rust rewrite of the IdP lives in [`idp-rs/`](idp-rs/README.md). It is not the
-default yet. To run it beside the JS stack:
+The previous JavaScript IdP stays runnable beside the Rust one until it is
+retired:
 
 ```bash
-docker compose --profile rust up --build
+docker compose --profile js up --build
 ```
 
-| | JS (default) | Rust (`rust` profile) |
+| | Rust (default) | JS (`js` profile) |
 | --- | --- | --- |
 | IdP | http://localhost:3000 | http://127.0.0.1:3001 |
 | Demo app | http://localhost:8080 | http://127.0.0.1:8081 |
 
-The Rust stack uses `127.0.0.1` on purpose: browsers scope cookies by host,
-not by port, so the two stacks' sign-ins stay apart. It reads the same
-`users.json` (read-only) and the same `.env` secrets with the same boot gates,
-and keeps its own signing keys on the `keystone-rs-data` volume. Plain
-`docker compose up` is unchanged.
-
-Like the JS IdP, it keeps sessions and tokens in SQLite on its data volume
-(`keystone.db`, mode 0600), so a restart does not sign anyone out.
+The JS stack uses `127.0.0.1` on purpose: browsers scope cookies by host, not
+by port, so the two stacks' sign-ins stay apart. It uses the same `.env`
+secrets and boot gates and keeps its own `keystone-js-data` volume, so the two
+never write one data dir at once. A `keystone-rs-data` volume left over from
+the earlier `rust` preview profile is no longer used; `docker volume rm` it.
 
 ## Run without Docker
 
-Needs Node.js 22+.
+This runs the JS IdP; for the Rust one, see [`idp-rs/README.md`](idp-rs/README.md#run-locally). Needs Node.js 22+.
 
 ```bash
 export KEYSTONE_DEMO_PASSWORD='your-lab-password'
@@ -261,13 +266,13 @@ After a successful login the demo app shows **Log out**. That clears the RP sess
 ## Layout
 
 ```
-idp/                 OIDC provider (express + oidc-provider)
-idp-rs/              Rust rewrite of the IdP (compose profile `rust`)
+idp-rs/              OIDC provider (Rust: axum + josekit), the compose default
+idp/                 Previous JS IdP (express + oidc-provider), compose profile `js`
 idp/bin/             User-management CLI
 demo-app/            Relying party (express + openid-client)
 scripts/             curl OIDC walkthrough, demo-app end-to-end, login-throttle check
 docker-compose.yml       IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
-                         (profile `rust`: Rust IdP on 3001, its demo on 8081)
+                         (profile `js`: JS IdP on 3001, its demo on 8081)
 docker-compose.tls.yml   Optional Caddy TLS overlay (3443 / 8443)
 Caddyfile                Reverse proxy config for that overlay
 ```
@@ -291,7 +296,7 @@ What v1 does and does not defend against, so the gaps are on the record:
 | Login CSRF | Double-submit token in a `SameSite=Strict` cookie, compared in constant time |
 | Placeholder credentials | Refused at boot -- including a `password_hash` a user file supplies for a denylisted password |
 | Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
-| Container | Runs as the unprivileged `node` user, dependencies installed from a lockfile with `--ignore-scripts` |
+| Container | Runs as unprivileged uid 1000; Rust built `--locked` from `Cargo.lock`, Node dependencies from a lockfile with `--ignore-scripts` |
 | Provider state | SQLite on the data volume at mode 0600; survives a restart |
 | Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1` |
 

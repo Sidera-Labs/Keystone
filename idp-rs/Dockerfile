@@ -1,5 +1,4 @@
-# Rust IdP image. Opt-in under the compose `rust` profile; JS idp/ stays the
-# default until the flip (#24 phase 2).
+# Rust IdP image: the compose default `idp` service.
 FROM rust:1.98-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -7,11 +6,14 @@ COPY keystone-idp ./keystone-idp
 RUN cargo build --release --locked -p keystone-idp
 
 # josekit links OpenSSL (libssl3) dynamically, which distroless/cc lacks.
+# uid/gid 1000 matches the JS image's `node` user, so this image can take over
+# an existing keystone-data volume (same jwks.json / cookie-keys.txt, 0600).
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libssl3 \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin keystone \
+ && groupadd --gid 1000 keystone \
+ && useradd --uid 1000 --gid 1000 --home-dir /nonexistent --shell /usr/sbin/nologin keystone \
  && mkdir -p /data \
  && chown keystone:keystone /data
 COPY --from=build /src/target/release/keystone-idp /usr/local/bin/keystone-idp
