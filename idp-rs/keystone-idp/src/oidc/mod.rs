@@ -813,4 +813,79 @@ mod parity_tests {
             "http://127.0.0.1:3000/token/revocation"
         );
     }
+
+    // Codex review on #39: grants must follow the session they belong to.
+
+    #[tokio::test]
+    async fn reauthenticating_keeps_tokens_and_logout_still_revokes_them() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let access = browser.access_token_for_new_sign_in().await;
+
+        // Same account signs in again with prompt=login: a new session...
+        let before = browser.jar["ks_session"].clone();
+        let uid = browser.start(&format!("{AUTH}&prompt=login")).await;
+        let csrf = browser.login_page(&uid).await;
+        browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        assert_ne!(browser.jar["ks_session"], before);
+        // ...the earlier token still works...
+        assert_eq!(browser.userinfo_status(&access).await, StatusCode::OK);
+        // ...and logging out now revokes it too.
+        let xsrf = browser.logout_page(LOGOUT).await;
+        browser
+            .post_form("/session/end/confirm", &format!("xsrf={xsrf}&logout=yes"))
+            .await;
+        assert_eq!(
+            browser.userinfo_status(&access).await,
+            StatusCode::UNAUTHORIZED,
+            "token from the replaced session must not survive logout"
+        );
+    }
+
+    fn token_for(session_id: &str, client_id: &str, token: &str) -> state::AccessTokenRecord {
+        state::AccessTokenRecord {
+            token: token.into(),
+            account_id: "usr_michael".into(),
+            client_id: client_id.into(),
+            scope: "openid".into(),
+            session_id: session_id.into(),
+            expires_at: state::expires_in(600),
+        }
+    }
+
+    #[test]
+    fn signing_in_as_someone_else_revokes_the_previous_accounts_tokens() {
+        let state = test_state();
+        let old = state.create_session("usr_michael");
+        assert!(state.issue_access_token(token_for(&old.id, "keystone-demo", "t-old")));
+        let new = state.replace_session(Some(&old), "usr_someone_else");
+        assert!(state.get_access_token("t-old").is_none());
+        assert!(state.get_session(&old.id).is_none());
+        assert_ne!(new.id, old.id);
+    }
+
+    #[test]
+    fn declined_logout_keeps_other_clients_tokens_on_the_rotated_session() {
+        let state = test_state();
+        let s = state.create_session("usr_michael");
+        assert!(state.issue_access_token(token_for(&s.id, "other-app", "t-other")));
+        let rotated = state.rotate_session_id(&s.id).unwrap();
+        let moved = state.get_access_token("t-other").unwrap();
+        assert_eq!(moved.session_id, rotated.id, "follows the session");
+        // So a later full logout of the rotated session revokes it.
+        state.revoke_session_grants(&rotated.id, None);
+        assert!(state.get_access_token("t-other").is_none());
+    }
+
+    #[test]
+    fn no_access_token_for_a_session_that_ended_mid_exchange() {
+        let state = test_state();
+        let s = state.create_session("usr_michael");
+        // Logout lands after /token consumed the code but before it stored
+        // the access token.
+        state.revoke_session_grants(&s.id, None);
+        state.destroy_session(&s.id);
+        assert!(!state.issue_access_token(token_for(&s.id, "keystone-demo", "late")));
+        assert!(state.get_access_token("late").is_none());
+    }
 }

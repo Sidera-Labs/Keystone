@@ -238,9 +238,16 @@ impl OidcRuntime {
         Some(item)
     }
 
-    pub fn put_access_token(&self, token: AccessTokenRecord) {
+    /// Store an access token only if its IdP session still exists, under the
+    /// same lock logout revokes with. A logout racing the token exchange makes
+    /// this return false instead of minting a token for a dead session.
+    pub fn issue_access_token(&self, token: AccessTokenRecord) -> bool {
         let mut store = self.store.lock().expect("store lock");
+        if !store.sessions.contains_key(&token.session_id) {
+            return false;
+        }
         store.access_tokens.insert(token.token.clone(), token);
+        true
     }
 
     pub fn get_access_token(&self, token: &str) -> Option<AccessTokenRecord> {
@@ -279,6 +286,31 @@ impl OidcRuntime {
         Some(session)
     }
 
+    /// Sign-in: a fresh session replaces whatever this browser had, in one
+    /// step. Re-authenticating as the same account keeps its codes and tokens,
+    /// now under the new session so a later logout still revokes them;
+    /// signing in as someone else revokes the previous account's.
+    pub fn replace_session(&self, previous: Option<&Session>, account_id: &str) -> Session {
+        let session = Session {
+            id: random_token(),
+            account_id: account_id.to_string(),
+            expires_at: expires_in(TTL_SESSION),
+            logout: None,
+        };
+        let mut store = self.store.lock().expect("store lock");
+        store.prune(Instant::now());
+        store.sessions.insert(session.id.clone(), session.clone());
+        if let Some(old) = previous {
+            if old.account_id == account_id {
+                store.reassign_grants(&old.id, &session.id);
+            } else {
+                store.revoke_grants(&old.id, None);
+            }
+            store.sessions.remove(&old.id);
+        }
+        session
+    }
+
     pub fn destroy_session(&self, id: &str) {
         self.store.lock().expect("store lock").sessions.remove(id);
     }
@@ -303,16 +335,18 @@ impl OidcRuntime {
         let mut session = store.sessions.remove(old_id)?;
         session.id = random_token();
         store.sessions.insert(session.id.clone(), session.clone());
+        // Other clients' codes and tokens follow the session to its new id.
+        store.reassign_grants(old_id, &session.id);
         Some(session)
     }
 
     /// Revoke codes and access tokens issued under a session, for one client
     /// or (None) all of them.
     pub fn revoke_session_grants(&self, session_id: &str, client_id: Option<&str>) {
-        let matches = |sid: &str, cid: &str| sid == session_id && client_id.is_none_or(|c| c == cid);
-        let mut store = self.store.lock().expect("store lock");
-        store.codes.retain(|_, c| !matches(&c.session_id, &c.client_id));
-        store.access_tokens.retain(|_, t| !matches(&t.session_id, &t.client_id));
+        self.store
+            .lock()
+            .expect("store lock")
+            .revoke_grants(session_id, client_id);
     }
 
     /// RFC 7009: drop the token if it belongs to `client_id`; silent otherwise.
@@ -409,6 +443,23 @@ impl OidcRuntime {
 }
 
 impl Store {
+    fn revoke_grants(&mut self, session_id: &str, client_id: Option<&str>) {
+        let matches =
+            |sid: &str, cid: &str| sid == session_id && client_id.is_none_or(|c| c == cid);
+        self.codes.retain(|_, c| !matches(&c.session_id, &c.client_id));
+        self.access_tokens
+            .retain(|_, t| !matches(&t.session_id, &t.client_id));
+    }
+
+    fn reassign_grants(&mut self, from: &str, to: &str) {
+        for c in self.codes.values_mut().filter(|c| c.session_id == from) {
+            c.session_id = to.to_string();
+        }
+        for t in self.access_tokens.values_mut().filter(|t| t.session_id == from) {
+            t.session_id = to.to_string();
+        }
+    }
+
     /// Drop expired entries so long-running processes do not grow unbounded.
     fn prune(&mut self, now: Instant) {
         self.interactions.retain(|_, i| i.expires_at >= now);

@@ -47,7 +47,7 @@ pub async fn token(
     }
 
     let access_token = random_token();
-    state.put_access_token(AccessTokenRecord {
+    let issued = state.issue_access_token(AccessTokenRecord {
         token: access_token.clone(),
         account_id: auth_code.account_id.clone(),
         client_id: auth_code.client_id.clone(),
@@ -55,6 +55,10 @@ pub async fn token(
         session_id: auth_code.session_id.clone(),
         expires_at: expires_in(TTL_ACCESS),
     });
+    if !issued {
+        // The session ended (logout) between issuing the code and now.
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "session ended");
+    }
 
     let id_token = match state.mint_id_token(
         &auth_code.account_id,

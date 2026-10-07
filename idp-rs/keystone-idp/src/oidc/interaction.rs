@@ -208,10 +208,8 @@ pub async fn post_login(
 
     // A sign-in always starts a new session; any earlier one in this browser
     // is dropped rather than reused (no session fixation).
-    if let Some(old) = current_session(&state, &headers) {
-        state.destroy_session(&old.id);
-    }
-    let session = state.create_session(&account_id);
+    let previous = current_session(&state, &headers);
+    let session = state.replace_session(previous.as_ref(), &account_id);
     let mut res = redirect_with_code(&state, &interaction, &account_id, &session.id);
     append_cookie(
         &mut res,
