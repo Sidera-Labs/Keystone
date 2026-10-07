@@ -162,12 +162,14 @@ pub async fn post_login(
     }
 
     let keys = login_keys(&client_ip(&state, &headers, peer), &form.username);
-    let checked = state
+    // Reserve the attempt before the (slow) password check, so a concurrent
+    // burst counts against the limit immediately.
+    let admitted = state
         .throttle
         .lock()
         .expect("throttle lock")
-        .check(&keys, Instant::now());
-    if let Err(retry_after) = checked {
+        .begin(&keys, Instant::now());
+    if let Err(retry_after) = admitted {
         let minutes = retry_after.div_ceil(60);
         let mut res = retry(
             StatusCode::TOO_MANY_REQUESTS,
@@ -191,20 +193,15 @@ pub async fn post_login(
     .ok()
     .flatten();
 
+    state.throttle.lock().expect("throttle lock").finish(
+        &keys,
+        Instant::now(),
+        account_id.is_some(),
+    );
     let Some(account_id) = account_id else {
-        state
-            .throttle
-            .lock()
-            .expect("throttle lock")
-            .record_failure(&keys, Instant::now());
         // One message for a bad username and a bad password alike.
         return retry(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
-    state
-        .throttle
-        .lock()
-        .expect("throttle lock")
-        .reset(&keys, Instant::now());
 
     let code = random_token();
     state.put_code(AuthCode {

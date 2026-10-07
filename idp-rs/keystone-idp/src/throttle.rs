@@ -26,6 +26,10 @@ pub struct Throttle {
     max_keys: usize,
     entries: HashMap<String, Entry>,
     next_seq: u64,
+    /// Attempts admitted by [`Throttle::begin`] and not yet finished. Counted
+    /// against the limit so a concurrent burst cannot outrun the lockout while
+    /// its password checks are still running.
+    in_flight: HashMap<String, u32>,
 }
 
 impl Default for Throttle {
@@ -43,6 +47,46 @@ impl Throttle {
             max_keys,
             entries: HashMap::new(),
             next_seq: 0,
+            in_flight: HashMap::new(),
+        }
+    }
+
+    /// Admit one attempt and reserve its slot, atomically. Refused while any
+    /// key is locked, or while recent failures plus attempts already in flight
+    /// reach the limit (`Err(1)`: retry shortly). Pair with [`Throttle::finish`].
+    pub fn begin(&mut self, keys: &[String], at: Instant) -> Result<(), u64> {
+        self.check(keys, at)?;
+        let saturated = keys.iter().any(|k| {
+            let failures = self
+                .entries
+                .get(k)
+                .filter(|e| at.saturating_duration_since(e.updated_at) <= self.window)
+                .map_or(0, |e| e.failures);
+            failures + self.in_flight.get(k).copied().unwrap_or(0) >= self.max_failures
+        });
+        if saturated {
+            return Err(1);
+        }
+        for key in keys {
+            *self.in_flight.entry(key.clone()).or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    /// Release a slot taken by [`Throttle::begin`] and record the outcome.
+    pub fn finish(&mut self, keys: &[String], at: Instant, succeeded: bool) {
+        for key in keys {
+            if let Some(n) = self.in_flight.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    self.in_flight.remove(key);
+                }
+            }
+        }
+        if succeeded {
+            self.reset(keys, at);
+        } else {
+            self.record_failure(keys, at);
         }
     }
 
@@ -200,6 +244,42 @@ mod tests {
             t.check(&keys(), later).is_err(),
             "a success does not lift a lock"
         );
+    }
+
+    #[test]
+    fn concurrent_attempts_cannot_outrun_the_limit() {
+        let mut t = Throttle::default();
+        let t0 = Instant::now();
+        // Five admitted at once (none finished yet); the sixth is refused.
+        for _ in 0..5 {
+            assert!(t.begin(&keys(), t0).is_ok());
+        }
+        assert_eq!(t.begin(&keys(), t0), Err(1));
+        // Same username from another address is refused too.
+        assert!(t.begin(&login_keys("10.9.9.9", "michael"), t0).is_err());
+        for _ in 0..5 {
+            t.finish(&keys(), t0, false);
+        }
+        assert_eq!(
+            t.check(&keys(), t0),
+            Err(15 * 60),
+            "all five failed: locked"
+        );
+        assert!(t.in_flight.is_empty());
+    }
+
+    #[test]
+    fn reservations_count_with_past_failures_and_clear_on_success() {
+        let mut t = Throttle::default();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            t.record_failure(&keys(), t0);
+        }
+        assert!(t.begin(&keys(), t0).is_ok());
+        assert!(t.begin(&keys(), t0).is_ok());
+        assert_eq!(t.begin(&keys(), t0), Err(1), "3 failures + 2 in flight");
+        t.finish(&keys(), t0, true);
+        assert!(t.begin(&keys(), t0).is_ok(), "a success clears the tally");
     }
 
     #[test]

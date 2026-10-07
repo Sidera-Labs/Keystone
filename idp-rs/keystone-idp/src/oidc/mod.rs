@@ -429,4 +429,46 @@ mod parity_tests {
         assert!((899..=900).contains(&retry_after));
         assert!(body_text(res).await.contains("Try again in 15 minute(s)"));
     }
+
+    #[tokio::test]
+    async fn concurrent_guesses_across_interactions_respect_the_limit() {
+        let state = test_state();
+        // Twelve separate sign-in attempts, all submitted at once with a wrong
+        // password: no more than five may reach the password check.
+        let mut forms = Vec::new();
+        for _ in 0..12 {
+            let mut b = Browser::new(&state);
+            let uid = b.start(AUTH).await;
+            let csrf = b.login_page(&uid).await;
+            forms.push((b, uid, csrf));
+        }
+        let results = futures_join_all(forms.into_iter().map(|(mut b, uid, csrf)| async move {
+            b.submit(&uid, &csrf, "michael", "wrong-password").await.status()
+        }))
+        .await;
+        let checked = results.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count();
+        let refused = results.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count();
+        assert!(checked <= 5, "{checked} password checks ran: {results:?}");
+        assert_eq!(checked + refused, 12);
+        // And the account is locked afterwards, right password or not.
+        let mut b = Browser::new(&state);
+        let uid = b.start(AUTH).await;
+        let csrf = b.login_page(&uid).await;
+        let res = b.submit(&uid, &csrf, "michael", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// Minimal join_all so the tests need no extra crate.
+    async fn futures_join_all<F>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let handles: Vec<_> = futs.into_iter().map(tokio::spawn).collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.await.unwrap());
+        }
+        out
+    }
 }
