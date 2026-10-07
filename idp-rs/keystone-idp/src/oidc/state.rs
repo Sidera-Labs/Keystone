@@ -13,7 +13,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use super::store::{now_ms, Kind, StateDb};
+use super::store::{now_ms, Kind, StateDb, StoreResult};
 
 use crate::config::Config;
 use crate::keys::{public_jwks_document, KeyMaterial};
@@ -198,19 +198,18 @@ impl OidcRuntime {
         self.store.lock().expect("store lock")
     }
 
-    pub fn put_interaction(&self, i: Interaction) {
-        let db = self.db();
-        db.put(
+    pub fn put_interaction(&self, i: Interaction) -> StoreResult<()> {
+        self.db().put(
             Kind::Interaction,
             &i.uid,
             &i,
             None,
             Some(&i.client_id),
             i.expires_at,
-        );
+        )
     }
 
-    pub fn take_interaction(&self, uid: &str) -> Option<Interaction> {
+    pub fn take_interaction(&self, uid: &str) -> StoreResult<Option<Interaction>> {
         self.db().take(Kind::Interaction, uid)
     }
 
@@ -218,29 +217,28 @@ impl OidcRuntime {
         self.db().get(Kind::Interaction, uid)
     }
 
-    pub fn put_code(&self, c: AuthCode) {
-        let db = self.db();
-        db.put(
+    pub fn put_code(&self, c: AuthCode) -> StoreResult<()> {
+        self.db().put(
             Kind::Code,
             &c.code,
             &c,
             Some(&c.session_id),
             Some(&c.client_id),
             c.expires_at,
-        );
+        )
     }
 
-    pub fn take_code(&self, code: &str) -> Option<AuthCode> {
+    pub fn take_code(&self, code: &str) -> StoreResult<Option<AuthCode>> {
         self.db().take(Kind::Code, code)
     }
 
     /// Store an access token only if its IdP session still exists, under the
     /// same lock logout revokes with. A logout racing the token exchange makes
     /// this return false instead of minting a token for a dead session.
-    pub fn issue_access_token(&self, t: AccessTokenRecord) -> bool {
+    pub fn issue_access_token(&self, t: AccessTokenRecord) -> StoreResult<bool> {
         let db = self.db();
         if db.get::<Session>(Kind::Session, &t.session_id).is_none() {
-            return false;
+            return Ok(false);
         }
         db.put(
             Kind::AccessToken,
@@ -249,8 +247,8 @@ impl OidcRuntime {
             Some(&t.session_id),
             Some(&t.client_id),
             t.expires_at,
-        );
-        true
+        )?;
+        Ok(true)
     }
 
     pub fn get_access_token(&self, token: &str) -> Option<AccessTokenRecord> {
@@ -258,24 +256,8 @@ impl OidcRuntime {
     }
 
     /// Start a fresh IdP session (never reuse an id across logins: no fixation).
-    pub fn create_session(&self, account_id: &str) -> Session {
-        let session = Session {
-            id: random_token(),
-            account_id: account_id.to_string(),
-            expires_at: expires_in(TTL_SESSION),
-            logout: None,
-        };
-        let db = self.db();
-        db.prune();
-        db.put(
-            Kind::Session,
-            &session.id,
-            &session,
-            None,
-            None,
-            session.expires_at,
-        );
-        session
+    pub fn create_session(&self, account_id: &str) -> StoreResult<Session> {
+        self.replace_session(None, account_id)
     }
 
     /// Live session whose account still exists.
@@ -289,10 +271,14 @@ impl OidcRuntime {
     }
 
     /// Sign-in: a fresh session replaces whatever this browser had, in one
-    /// step. Re-authenticating as the same account keeps its codes and tokens,
-    /// now under the new session so a later logout still revokes them;
-    /// signing in as someone else revokes the previous account's.
-    pub fn replace_session(&self, previous: Option<&Session>, account_id: &str) -> Session {
+    /// transaction. Re-authenticating as the same account keeps its codes and
+    /// tokens, now under the new session so a later logout still revokes
+    /// them; signing in as someone else revokes the previous account's.
+    pub fn replace_session(
+        &self,
+        previous: Option<&Session>,
+        account_id: &str,
+    ) -> StoreResult<Session> {
         let session = Session {
             id: random_token(),
             account_id: account_id.to_string(),
@@ -301,49 +287,52 @@ impl OidcRuntime {
         };
         let db = self.db();
         db.prune();
-        db.put(
-            Kind::Session,
-            &session.id,
-            &session,
-            None,
-            None,
-            session.expires_at,
-        );
-        if let Some(old) = previous {
-            if old.account_id == account_id {
-                db.reassign_grants(&old.id, &session.id);
-            } else {
-                db.revoke_grants(&old.id, None);
-            }
-            db.delete(Kind::Session, &old.id);
-        }
-        session
-    }
-
-    pub fn destroy_session(&self, id: &str) {
-        self.db().delete(Kind::Session, id);
-    }
-
-    pub fn set_logout_request(&self, session_id: &str, request: LogoutRequest) {
-        let db = self.db();
-        if let Some(mut session) = db.get::<Session>(Kind::Session, session_id) {
-            session.logout = Some(request);
+        db.atomic(|db| {
             db.put(
                 Kind::Session,
-                session_id,
+                &session.id,
                 &session,
                 None,
                 None,
                 session.expires_at,
-            );
-        }
+            )?;
+            if let Some(old) = previous {
+                if old.account_id == account_id {
+                    db.reassign_grants(&old.id, &session.id)?;
+                } else {
+                    db.revoke_grants(&old.id, None)?;
+                }
+                db.delete(Kind::Session, &old.id)?;
+            }
+            Ok(())
+        })?;
+        Ok(session)
     }
 
-    /// One-shot: a confirm form can be submitted once.
-    pub fn take_logout_request(&self, session_id: &str) -> Option<LogoutRequest> {
+    /// Full logout: the session and every code and token issued under it go
+    /// together, or nothing changes.
+    pub fn end_session(&self, id: &str) -> StoreResult<()> {
+        self.db().atomic(|db| {
+            db.revoke_grants(id, None)?;
+            db.delete(Kind::Session, id)
+        })
+    }
+
+    pub fn destroy_session(&self, id: &str) -> StoreResult<()> {
+        self.db().delete(Kind::Session, id)
+    }
+
+    /// Ok(false) when the session is gone.
+    pub fn set_logout_request(
+        &self,
+        session_id: &str,
+        request: LogoutRequest,
+    ) -> StoreResult<bool> {
         let db = self.db();
-        let mut session = db.get::<Session>(Kind::Session, session_id)?;
-        let request = session.logout.take()?;
+        let Some(mut session) = db.get::<Session>(Kind::Session, session_id) else {
+            return Ok(false);
+        };
+        session.logout = Some(request);
         db.put(
             Kind::Session,
             session_id,
@@ -351,37 +340,72 @@ impl OidcRuntime {
             None,
             None,
             session.expires_at,
-        );
-        Some(request)
+        )?;
+        Ok(true)
+    }
+
+    /// One-shot: a confirm form can be submitted once.
+    pub fn take_logout_request(&self, session_id: &str) -> StoreResult<Option<LogoutRequest>> {
+        let db = self.db();
+        let Some(mut session) = db.get::<Session>(Kind::Session, session_id) else {
+            return Ok(None);
+        };
+        let Some(request) = session.logout.take() else {
+            return Ok(None);
+        };
+        db.put(
+            Kind::Session,
+            session_id,
+            &session,
+            None,
+            None,
+            session.expires_at,
+        )?;
+        Ok(Some(request))
     }
 
     /// Give a session a new id, keeping its sign-in (oidc-provider
     /// `resetIdentifier` after a single-client logout).
-    pub fn rotate_session_id(&self, old_id: &str) -> Option<Session> {
+    pub fn rotate_session_id(&self, old_id: &str) -> StoreResult<Option<Session>> {
         let db = self.db();
-        let mut session = db.get::<Session>(Kind::Session, old_id)?;
+        let Some(mut session) = db.get::<Session>(Kind::Session, old_id) else {
+            return Ok(None);
+        };
         session.id = random_token();
-        db.rekey(Kind::Session, old_id, &session.id, &session);
-        // Other clients' codes and tokens follow the session to its new id.
-        db.reassign_grants(old_id, &session.id);
-        Some(session)
+        db.atomic(|db| {
+            db.rekey(Kind::Session, old_id, &session.id, &session)?;
+            // Other clients' codes and tokens follow the session to its new id.
+            db.reassign_grants(old_id, &session.id)
+        })?;
+        Ok(Some(session))
     }
 
     /// Revoke codes and access tokens issued under a session, for one client
     /// or (None) all of them.
-    pub fn revoke_session_grants(&self, session_id: &str, client_id: Option<&str>) {
-        self.db().revoke_grants(session_id, client_id);
+    pub fn revoke_session_grants(
+        &self,
+        session_id: &str,
+        client_id: Option<&str>,
+    ) -> StoreResult<()> {
+        self.db().revoke_grants(session_id, client_id)
     }
 
     /// RFC 7009: drop the token if it belongs to `client_id`; silent otherwise.
-    pub fn revoke_access_token(&self, token: &str, client_id: &str) {
+    pub fn revoke_access_token(&self, token: &str, client_id: &str) -> StoreResult<()> {
         let db = self.db();
         if db
             .get::<AccessTokenRecord>(Kind::AccessToken, token)
             .is_some_and(|t| t.client_id == client_id)
         {
-            db.delete(Kind::AccessToken, token);
+            db.delete(Kind::AccessToken, token)?;
         }
+        Ok(())
+    }
+
+    /// Tests: make every later state write fail (full or read-only disk).
+    #[cfg(test)]
+    pub fn refuse_writes(&self) {
+        self.db().refuse_writes();
     }
 
     /// Drop expired state. Safe to call on a timer.

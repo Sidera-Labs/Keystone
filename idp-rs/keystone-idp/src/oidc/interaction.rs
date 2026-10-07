@@ -23,6 +23,9 @@ use crate::views::{error_page, login_page, percent_encode};
 
 pub const BINDING_COOKIE: &str = "ks_interaction";
 
+const STORE_FAILED: &str =
+    "Keystone could not save this sign-in. Try again in a moment; if it keeps failing, check the IdP's log.";
+
 const EXPIRED: &str =
     "This sign-in session expired or is not valid. Go back to the app and sign in again.";
 
@@ -144,16 +147,22 @@ pub async fn post_login(
 ) -> Response {
     // Consume first — concurrent POSTs must not both mint codes. Every
     // rejection below puts it back so the operator can retry.
-    let Some(interaction) = state.take_interaction(&uid) else {
-        return error_response(StatusCode::BAD_REQUEST, EXPIRED);
+    let interaction = match state.take_interaction(&uid) {
+        Ok(Some(i)) => i,
+        Ok(None) => return error_response(StatusCode::BAD_REQUEST, EXPIRED),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED),
     };
     let retry = |status: StatusCode, error: &str| {
-        state.put_interaction(interaction.clone());
+        if state.put_interaction(interaction.clone()).is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
+        }
         login_response(&state, &uid, status, Some(error))
     };
 
     if !bound_to_this_browser(&headers, &interaction.binding) {
-        state.put_interaction(interaction.clone());
+        if state.put_interaction(interaction.clone()).is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
+        }
         return error_response(StatusCode::BAD_REQUEST, EXPIRED);
     }
 
@@ -209,7 +218,9 @@ pub async fn post_login(
     // A sign-in always starts a new session; any earlier one in this browser
     // is dropped rather than reused (no session fixation).
     let previous = current_session(&state, &headers);
-    let session = state.replace_session(previous.as_ref(), &account_id);
+    let Ok(session) = state.replace_session(previous.as_ref(), &account_id) else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
+    };
     let mut res = redirect_with_code(&state, &interaction, &account_id, &session.id);
     append_cookie(
         &mut res,
@@ -227,7 +238,7 @@ pub(super) fn redirect_with_code(
     session_id: &str,
 ) -> Response {
     let code = random_token();
-    state.put_code(AuthCode {
+    let saved = state.put_code(AuthCode {
         code: code.clone(),
         client_id: request.client_id.clone(),
         redirect_uri: request.redirect_uri.clone(),
@@ -237,6 +248,10 @@ pub(super) fn redirect_with_code(
         session_id: session_id.to_string(),
         expires_at: expires_in(TTL_CODE),
     });
+    if saved.is_err() {
+        // Never hand the client a code that was not stored.
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
+    }
     let mut params = vec![("code", code.as_str())];
     if let Some(state_val) = &request.state {
         params.push(("state", state_val));

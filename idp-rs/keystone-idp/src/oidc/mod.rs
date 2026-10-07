@@ -942,9 +942,13 @@ mod parity_tests {
     #[test]
     fn signing_in_as_someone_else_revokes_the_previous_accounts_tokens() {
         let state = test_state();
-        let old = state.create_session("usr_michael");
-        assert!(state.issue_access_token(token_for(&old.id, "keystone-demo", "t-old")));
-        let new = state.replace_session(Some(&old), "usr_someone_else");
+        let old = state.create_session("usr_michael").unwrap();
+        assert!(state
+            .issue_access_token(token_for(&old.id, "keystone-demo", "t-old"))
+            .unwrap());
+        let new = state
+            .replace_session(Some(&old), "usr_someone_else")
+            .unwrap();
         assert!(state.get_access_token("t-old").is_none());
         assert!(state.get_session(&old.id).is_none());
         assert_ne!(new.id, old.id);
@@ -953,25 +957,29 @@ mod parity_tests {
     #[test]
     fn declined_logout_keeps_other_clients_tokens_on_the_rotated_session() {
         let state = test_state();
-        let s = state.create_session("usr_michael");
-        assert!(state.issue_access_token(token_for(&s.id, "other-app", "t-other")));
-        let rotated = state.rotate_session_id(&s.id).unwrap();
+        let s = state.create_session("usr_michael").unwrap();
+        assert!(state
+            .issue_access_token(token_for(&s.id, "other-app", "t-other"))
+            .unwrap());
+        let rotated = state.rotate_session_id(&s.id).unwrap().unwrap();
         let moved = state.get_access_token("t-other").unwrap();
         assert_eq!(moved.session_id, rotated.id, "follows the session");
         // So a later full logout of the rotated session revokes it.
-        state.revoke_session_grants(&rotated.id, None);
+        state.revoke_session_grants(&rotated.id, None).unwrap();
         assert!(state.get_access_token("t-other").is_none());
     }
 
     #[test]
     fn no_access_token_for_a_session_that_ended_mid_exchange() {
         let state = test_state();
-        let s = state.create_session("usr_michael");
+        let s = state.create_session("usr_michael").unwrap();
         // Logout lands after /token consumed the code but before it stored
         // the access token.
-        state.revoke_session_grants(&s.id, None);
-        state.destroy_session(&s.id);
-        assert!(!state.issue_access_token(token_for(&s.id, "keystone-demo", "late")));
+        state.revoke_session_grants(&s.id, None).unwrap();
+        state.destroy_session(&s.id).unwrap();
+        assert!(!state
+            .issue_access_token(token_for(&s.id, "keystone-demo", "late"))
+            .unwrap());
         assert!(state.get_access_token("late").is_none());
     }
 
@@ -1001,5 +1009,74 @@ mod parity_tests {
         let csrf = browser.login_page(&uid).await;
         let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    }
+
+    // Codex review on #43: a write that fails must never look like success.
+
+    #[tokio::test]
+    async fn failed_writes_never_hand_out_unsaved_credentials() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let uid = browser.start(AUTH).await;
+        let csrf = browser.login_page(&uid).await;
+
+        state.refuse_writes();
+        // Sign-in: no redirect carrying a code that was never stored, no cookie.
+        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(res.headers().get(header::LOCATION).is_none());
+        assert!(set_cookies(&res)
+            .iter()
+            .all(|c| !c.starts_with("ks_session=")));
+        // New authorizations fail loudly too.
+        let res = browser.get(AUTH).await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn failed_writes_do_not_fake_a_token_or_a_logout() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let callback = browser.sign_in().await;
+        let earlier = browser.exchange(&code_from(&callback)).await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let second = location(&browser.get(AUTH).await);
+        let xsrf = browser.logout_page(LOGOUT).await;
+
+        state.refuse_writes();
+        // Token exchange: 500, not a token that /me would reject.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/token")
+            .header(header::AUTHORIZATION, basic("ci-test-client-secret"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let body = format!(
+            "grant_type=authorization_code&code={}&redirect_uri=http://localhost:8080/callback",
+            code_from(&second)
+        );
+        let res = browser.send(req, Body::from(body)).await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body_text(res).await.contains("access_token"));
+
+        // Logout: not a redirect that claims success, and the token still works
+        // (nothing changed) rather than silently half-revoked.
+        let res = browser
+            .post_form("/session/end/confirm", &format!("xsrf={xsrf}&logout=yes"))
+            .await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(set_cookies(&res)
+            .iter()
+            .all(|c| !c.starts_with("ks_session=;")));
+        assert_eq!(browser.userinfo_status(&earlier).await, StatusCode::OK);
+        // Revocation: not 200.
+        let status = browser
+            .revoke(
+                Some(&basic("ci-test-client-secret")),
+                &format!("token={earlier}"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

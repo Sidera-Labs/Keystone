@@ -124,7 +124,7 @@ fn end_session(state: &AppState, headers: &HeaderMap, params: EndSessionParams) 
     };
 
     let secret = random_token();
-    state.set_logout_request(
+    let saved = state.set_logout_request(
         &session.id,
         LogoutRequest {
             secret: secret.clone(),
@@ -133,6 +133,9 @@ fn end_session(state: &AppState, headers: &HeaderMap, params: EndSessionParams) 
             post_logout_redirect_uri,
         },
     );
+    if saved.is_err() {
+        return store_failed();
+    }
     let host = state
         .config
         .issuer
@@ -155,10 +158,14 @@ pub async fn end_session_confirm(
     Form(form): Form<ConfirmForm>,
 ) -> Response {
     let session = current_session(&state, &headers);
-    let Some(request) = session
-        .as_ref()
-        .and_then(|s| state.take_logout_request(&s.id))
-    else {
+    let taken = match &session {
+        Some(s) => match state.take_logout_request(&s.id) {
+            Ok(r) => r,
+            Err(_) => return store_failed(),
+        },
+        None => None,
+    };
+    let Some(request) = taken else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -176,19 +183,28 @@ pub async fn end_session_confirm(
 
     let secure = state.secure_cookies();
     let sign_out_everywhere = form.logout.is_some_and(|v| !v.is_empty());
+    // A failed write must not look like a successful sign-out: the tokens
+    // would still work while the user believes they are gone.
     let cookie = if sign_out_everywhere {
-        state.revoke_session_grants(&session.id, None);
-        state.destroy_session(&session.id);
+        if state.end_session(&session.id).is_err() {
+            return store_failed();
+        }
         clear_session_cookie(secure)
     } else {
         // "No, stay signed in": end only this client's sign-in, keep the IdP
         // session under a fresh id.
         if let Some(client) = &request.client_id {
-            state.revoke_session_grants(&session.id, Some(client));
+            if state
+                .revoke_session_grants(&session.id, Some(client))
+                .is_err()
+            {
+                return store_failed();
+            }
         }
         match state.rotate_session_id(&session.id) {
-            Some(rotated) => session_cookie(&rotated.id, secure),
-            None => clear_session_cookie(secure),
+            Ok(Some(rotated)) => session_cookie(&rotated.id, secure),
+            Ok(None) => clear_session_cookie(secure),
+            Err(_) => return store_failed(),
         }
     };
 
@@ -202,6 +218,14 @@ pub async fn end_session_confirm(
     );
     append_cookie(&mut res, &cookie);
     res
+}
+
+fn store_failed() -> Response {
+    oauth_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "could not save the sign-out; nothing was changed",
+    )
 }
 
 /// 303 to the client's post-logout URI (with `state`), else the success page.

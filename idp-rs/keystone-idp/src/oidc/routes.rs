@@ -119,7 +119,13 @@ async fn authorize(
     }
 
     let cookie = binding_cookie(&uid, &request.binding, state.secure_cookies());
-    state.put_interaction(request);
+    if state.put_interaction(request).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"server_error","error_description":"could not save the sign-in"})),
+        )
+            .into_response();
+    }
     (
         [(header::SET_COOKIE, cookie)],
         Redirect::to(&format!("/interaction/{uid}")),

@@ -55,6 +55,24 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// A write that did not reach the database. Already logged; callers answer
+/// with a server error rather than hand out credentials that were not saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreError(pub String);
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+fn failed(kind: Kind, err: impl std::fmt::Display) -> StoreError {
+    tracing::error!(kind = kind.as_str(), %err, "state write failed");
+    StoreError(err.to_string())
+}
+
 pub struct StateDb {
     conn: Connection,
 }
@@ -98,29 +116,24 @@ impl StateDb {
         session_id: Option<&str>,
         client_id: Option<&str>,
         expires_at: u64,
-    ) {
-        let result = serde_json::to_string(value)
-            .map_err(|e| e.to_string())
-            .and_then(|payload| {
-                self.conn
-                    .execute(
-                        "INSERT OR REPLACE INTO oidc_state
-                           (kind, id, payload, session_id, client_id, expires_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            kind.as_str(),
-                            id,
-                            payload,
-                            session_id,
-                            client_id,
-                            expires_at as i64
-                        ],
-                    )
-                    .map_err(|e| e.to_string())
-            });
-        if let Err(err) = result {
-            tracing::error!(kind = kind.as_str(), %err, "state write failed");
-        }
+    ) -> StoreResult<()> {
+        let payload = serde_json::to_string(value).map_err(|e| failed(kind, e))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO oidc_state
+                   (kind, id, payload, session_id, client_id, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    kind.as_str(),
+                    id,
+                    payload,
+                    session_id,
+                    client_id,
+                    expires_at as i64
+                ],
+            )
+            .map(drop)
+            .map_err(|e| failed(kind, e))
     }
 
     /// Live record, or None if missing or expired.
@@ -137,7 +150,8 @@ impl StateDb {
     }
 
     /// Remove and return a live record in one statement (single use).
-    pub fn take<T: DeserializeOwned>(&self, kind: Kind, id: &str) -> Option<T> {
+    /// The removal is a write: a failure is an error, not "not found".
+    pub fn take<T: DeserializeOwned>(&self, kind: Kind, id: &str) -> StoreResult<Option<T>> {
         let row = self
             .conn
             .query_row(
@@ -146,61 +160,95 @@ impl StateDb {
                 params![kind.as_str(), id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
-            .optional();
-        let row = row.map(|o| o.filter(|(_, exp)| *exp > now_ms() as i64).map(|(p, _)| p));
-        decode(kind, row)
+            .optional()
+            .map_err(|e| failed(kind, e))?;
+        let live = row
+            .filter(|(_, exp)| *exp > now_ms() as i64)
+            .map(|(p, _)| p);
+        Ok(decode(kind, Ok(live)))
     }
 
-    pub fn delete(&self, kind: Kind, id: &str) {
-        self.log_err(
-            kind,
-            self.conn.execute(
+    pub fn delete(&self, kind: Kind, id: &str) -> StoreResult<()> {
+        self.conn
+            .execute(
                 "DELETE FROM oidc_state WHERE kind = ?1 AND id = ?2",
                 params![kind.as_str(), id],
-            ),
-        );
+            )
+            .map(drop)
+            .map_err(|e| failed(kind, e))
     }
 
     /// Move a record to a new id, replacing its payload, in one statement.
-    pub fn rekey<T: Serialize>(&self, kind: Kind, old_id: &str, new_id: &str, value: &T) {
-        let Ok(payload) = serde_json::to_string(value) else {
-            return;
-        };
-        self.log_err(
-            kind,
-            self.conn.execute(
+    pub fn rekey<T: Serialize>(
+        &self,
+        kind: Kind,
+        old_id: &str,
+        new_id: &str,
+        value: &T,
+    ) -> StoreResult<()> {
+        let payload = serde_json::to_string(value).map_err(|e| failed(kind, e))?;
+        self.conn
+            .execute(
                 "UPDATE oidc_state SET id = ?3, payload = ?4 WHERE kind = ?1 AND id = ?2",
                 params![kind.as_str(), old_id, new_id, payload],
-            ),
-        );
+            )
+            .map(drop)
+            .map_err(|e| failed(kind, e))
     }
 
     /// Delete codes and access tokens issued under a session, for one client
     /// or (None) all of them.
-    pub fn revoke_grants(&self, session_id: &str, client_id: Option<&str>) {
-        self.log_err(
-            Kind::AccessToken,
-            self.conn.execute(
+    pub fn revoke_grants(&self, session_id: &str, client_id: Option<&str>) -> StoreResult<()> {
+        self.conn
+            .execute(
                 "DELETE FROM oidc_state
                  WHERE kind IN ('code', 'access_token') AND session_id = ?1
                    AND (?2 IS NULL OR client_id = ?2)",
                 params![session_id, client_id],
-            ),
-        );
+            )
+            .map(drop)
+            .map_err(|e| failed(Kind::AccessToken, e))
     }
 
     /// Move codes and access tokens from one session to another; the column
     /// and the copy inside the JSON payload change together.
-    pub fn reassign_grants(&self, from: &str, to: &str) {
-        self.log_err(
-            Kind::AccessToken,
-            self.conn.execute(
+    pub fn reassign_grants(&self, from: &str, to: &str) -> StoreResult<()> {
+        self.conn
+            .execute(
                 "UPDATE oidc_state
                  SET session_id = ?2, payload = json_set(payload, '$.session_id', ?2)
                  WHERE kind IN ('code', 'access_token') AND session_id = ?1",
                 params![from, to],
-            ),
-        );
+            )
+            .map(drop)
+            .map_err(|e| failed(Kind::AccessToken, e))
+    }
+
+    /// Run several writes as one: all of them or none. Callers already hold
+    /// the runtime's store mutex, so nothing else interleaves on this
+    /// connection.
+    pub fn atomic<R>(&self, f: impl FnOnce(&Self) -> StoreResult<R>) -> StoreResult<R> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| failed(Kind::Session, e))?;
+        match f(self) {
+            Ok(r) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| failed(Kind::Session, e))?;
+                Ok(r)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// Tests: make every later write fail, like a full or read-only disk.
+    #[cfg(test)]
+    pub fn refuse_writes(&self) {
+        self.conn.pragma_update(None, "query_only", true).unwrap();
     }
 
     /// Drop expired rows. Reads already treat them as misses.
@@ -211,12 +259,6 @@ impl StateDb {
                 params![now_ms() as i64],
             )
             .unwrap_or(0)
-    }
-
-    fn log_err(&self, kind: Kind, result: rusqlite::Result<usize>) {
-        if let Err(err) = result {
-            tracing::error!(kind = kind.as_str(), %err, "state write failed");
-        }
     }
 }
 
@@ -272,7 +314,8 @@ mod tests {
         let path = dir.path().join("nested").join("keystone.db");
         {
             let db = StateDb::open(&path).unwrap();
-            db.put(Kind::Session, "s1", &rec("a"), None, None, later());
+            db.put(Kind::Session, "s1", &rec("a"), None, None, later())
+                .unwrap();
         }
         let db = StateDb::open(&path).unwrap();
         assert_eq!(db.get::<Rec>(Kind::Session, "s1"), Some(rec("a")));
@@ -288,21 +331,26 @@ mod tests {
     #[test]
     fn take_is_single_use_and_kinds_are_separate() {
         let db = StateDb::in_memory().unwrap();
-        db.put(Kind::Code, "x", &rec("code"), None, None, later());
-        db.put(Kind::AccessToken, "x", &rec("token"), None, None, later());
-        assert_eq!(db.take::<Rec>(Kind::Code, "x"), Some(rec("code")));
-        assert_eq!(db.take::<Rec>(Kind::Code, "x"), None);
+        db.put(Kind::Code, "x", &rec("code"), None, None, later())
+            .unwrap();
+        db.put(Kind::AccessToken, "x", &rec("token"), None, None, later())
+            .unwrap();
+        assert_eq!(db.take::<Rec>(Kind::Code, "x").unwrap(), Some(rec("code")));
+        assert_eq!(db.take::<Rec>(Kind::Code, "x").unwrap(), None);
         assert_eq!(db.get::<Rec>(Kind::AccessToken, "x"), Some(rec("token")));
     }
 
     #[test]
     fn expired_rows_are_misses_and_get_pruned() {
         let db = StateDb::in_memory().unwrap();
-        db.put(Kind::Code, "old", &rec("a"), None, None, now_ms() - 1);
-        db.put(Kind::Code, "new", &rec("b"), None, None, later());
+        db.put(Kind::Code, "old", &rec("a"), None, None, now_ms() - 1)
+            .unwrap();
+        db.put(Kind::Code, "new", &rec("b"), None, None, later())
+            .unwrap();
         assert_eq!(db.get::<Rec>(Kind::Code, "old"), None);
-        assert_eq!(db.take::<Rec>(Kind::Code, "old"), None);
-        db.put(Kind::Code, "old", &rec("a"), None, None, now_ms() - 1);
+        assert_eq!(db.take::<Rec>(Kind::Code, "old").unwrap(), None);
+        db.put(Kind::Code, "old", &rec("a"), None, None, now_ms() - 1)
+            .unwrap();
         assert_eq!(db.prune(), 1);
         assert_eq!(db.get::<Rec>(Kind::Code, "new"), Some(rec("b")));
     }
@@ -317,7 +365,8 @@ mod tests {
             Some("s"),
             Some("a"),
             later(),
-        );
+        )
+        .unwrap();
         db.put(
             Kind::AccessToken,
             "t2",
@@ -325,8 +374,10 @@ mod tests {
             Some("s"),
             Some("b"),
             later(),
-        );
-        db.put(Kind::Code, "c1", &rec("3"), Some("s"), Some("a"), later());
+        )
+        .unwrap();
+        db.put(Kind::Code, "c1", &rec("3"), Some("s"), Some("a"), later())
+            .unwrap();
         db.put(
             Kind::AccessToken,
             "t3",
@@ -334,15 +385,17 @@ mod tests {
             Some("other"),
             Some("a"),
             later(),
-        );
-        db.put(Kind::Session, "s", &rec("5"), Some("s"), None, later());
+        )
+        .unwrap();
+        db.put(Kind::Session, "s", &rec("5"), Some("s"), None, later())
+            .unwrap();
 
-        db.revoke_grants("s", Some("a"));
+        db.revoke_grants("s", Some("a")).unwrap();
         assert_eq!(db.get::<Rec>(Kind::AccessToken, "t1"), None);
         assert_eq!(db.get::<Rec>(Kind::Code, "c1"), None);
         assert!(db.get::<Rec>(Kind::AccessToken, "t2").is_some());
 
-        db.revoke_grants("s", None);
+        db.revoke_grants("s", None).unwrap();
         assert_eq!(db.get::<Rec>(Kind::AccessToken, "t2"), None);
         assert!(
             db.get::<Rec>(Kind::AccessToken, "t3").is_some(),
@@ -364,16 +417,18 @@ mod tests {
         let g = G {
             session_id: "old".into(),
         };
-        db.put(Kind::AccessToken, "t", &g, Some("old"), Some("a"), later());
-        db.put(Kind::Session, "old", &rec("s"), None, None, later());
-        db.reassign_grants("old", "new");
+        db.put(Kind::AccessToken, "t", &g, Some("old"), Some("a"), later())
+            .unwrap();
+        db.put(Kind::Session, "old", &rec("s"), None, None, later())
+            .unwrap();
+        db.reassign_grants("old", "new").unwrap();
         assert_eq!(
             db.get::<G>(Kind::AccessToken, "t"),
             Some(G {
                 session_id: "new".into()
             })
         );
-        db.revoke_grants("new", None);
+        db.revoke_grants("new", None).unwrap();
         assert_eq!(
             db.get::<G>(Kind::AccessToken, "t"),
             None,
@@ -386,10 +441,40 @@ mod tests {
     }
 
     #[test]
+    fn refused_writes_are_reported_and_atomic_rolls_back() {
+        let db = StateDb::in_memory().unwrap();
+        db.put(Kind::Session, "s", &rec("a"), None, None, later())
+            .unwrap();
+        let out = db.atomic(|db| {
+            db.delete(Kind::Session, "s")?;
+            Err::<(), _>(StoreError("later step failed".into()))
+        });
+        assert!(out.is_err());
+        assert_eq!(
+            db.get::<Rec>(Kind::Session, "s"),
+            Some(rec("a")),
+            "rolled back"
+        );
+
+        db.refuse_writes();
+        assert!(db
+            .put(Kind::Code, "c", &rec("b"), None, None, later())
+            .is_err());
+        assert!(db.delete(Kind::Session, "s").is_err());
+        assert!(db.revoke_grants("s", None).is_err());
+        assert_eq!(
+            db.get::<Rec>(Kind::Session, "s"),
+            Some(rec("a")),
+            "reads still work"
+        );
+    }
+
+    #[test]
     fn rekey_moves_a_record() {
         let db = StateDb::in_memory().unwrap();
-        db.put(Kind::Session, "old", &rec("a"), None, None, later());
-        db.rekey(Kind::Session, "old", "new", &rec("b"));
+        db.put(Kind::Session, "old", &rec("a"), None, None, later())
+            .unwrap();
+        db.rekey(Kind::Session, "old", "new", &rec("b")).unwrap();
         assert_eq!(db.get::<Rec>(Kind::Session, "old"), None);
         assert_eq!(db.get::<Rec>(Kind::Session, "new"), Some(rec("b")));
     }

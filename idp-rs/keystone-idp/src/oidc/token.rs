@@ -53,12 +53,22 @@ pub async fn token(
             "redirect_uri required",
         );
     };
-    let Some(auth_code) = state.take_code(code) else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "code invalid or expired",
-        );
+    let auth_code = match state.take_code(code) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "code invalid or expired",
+            )
+        }
+        Err(_) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "could not redeem the code",
+            )
+        }
     };
     if auth_code.client_id != client_id || auth_code.redirect_uri != redirect_uri {
         return oauth_error(
@@ -77,9 +87,17 @@ pub async fn token(
         session_id: auth_code.session_id.clone(),
         expires_at: expires_in(TTL_ACCESS),
     });
-    if !issued {
+    match issued {
+        Ok(true) => {}
         // The session ended (logout) between issuing the code and now.
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "session ended");
+        Ok(false) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "session ended"),
+        Err(_) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "could not save the access token",
+            )
+        }
     }
 
     let id_token = match state.mint_id_token(
@@ -143,7 +161,14 @@ pub async fn revocation(
             "missing required parameter 'token'",
         );
     };
-    state.revoke_access_token(&token, &client_id);
+    if state.revoke_access_token(&token, &client_id).is_err() {
+        // Not 200: the client must not believe the token is dead.
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "could not revoke the token",
+        );
+    }
     StatusCode::OK.into_response()
 }
 
