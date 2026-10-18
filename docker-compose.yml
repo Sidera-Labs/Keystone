@@ -1,5 +1,5 @@
 services:
-  # Rust IdP (idp-rs/), the default since #24 phase 2.
+  # Keystone IdP (Rust, idp-rs/).
   idp:
     build: ./idp-rs
     ports:
@@ -25,8 +25,8 @@ services:
       # to the host's 127.0.0.1 only, so the gateway is this machine here.
       KEYSTONE_SETUP_TRUST_GATEWAY: "1"
     volumes:
-      # Same volume, key files and uid as the JS IdP used, so an existing
-      # install keeps its signing key across the switch.
+      # Signing/cookie keys and the state DB. An install upgraded from the old
+      # JS IdP keeps this volume, so its signing key carries over unchanged.
       - keystone-data:/data
     healthcheck:
       test: ["CMD", "/usr/local/bin/keystone-idp", "healthcheck"]
@@ -63,61 +63,5 @@ services:
       idp:
         condition: service_healthy
 
-  # Previous JS IdP, kept beside the Rust one until it is retired (#24 phase 3):
-  #   docker compose --profile js up --build
-  # It answers on 127.0.0.1 rather than localhost: browsers scope cookies by
-  # host, not port, so a different host keeps the two stacks' sessions apart.
-  idp-js:
-    profiles: [js]
-    build: ./idp
-    ports:
-      - "127.0.0.1:3001:3000"
-    environment:
-      NODE_ENV: production
-      PORT: 3000
-      ISSUER: http://127.0.0.1:3001
-      DEMO_CLIENT_ID: keystone-demo
-      DEMO_CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
-      DEMO_REDIRECT_URI: http://127.0.0.1:8081/callback
-      DEMO_POST_LOGOUT_URI: http://127.0.0.1:8081/
-      KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
-      KEYSTONE_DEMO_PASSWORD: ${KEYSTONE_DEMO_PASSWORD:-}
-      DATA_DIR: /data
-    volumes:
-      # Its own volume: two IdPs must not write one data dir at once.
-      - keystone-js-data:/data
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
-
-  demo-app-js:
-    profiles: [js]
-    build: ./demo-app
-    ports:
-      - "127.0.0.1:8081:8080"
-    environment:
-      NODE_ENV: production
-      PORT: 8080
-      ISSUER: http://127.0.0.1:3001
-      IDP_INTERNAL_URL: http://idp-js:3000
-      CLIENT_ID: keystone-demo
-      CLIENT_SECRET: ${DEMO_CLIENT_SECRET:-local-demo-secret}
-      REDIRECT_URI: http://127.0.0.1:8081/callback
-      POST_LOGOUT_URI: http://127.0.0.1:8081/
-      KEYSTONE_DEV: ${KEYSTONE_DEV:-1}
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
-    depends_on:
-      idp-js:
-        condition: service_healthy
-
 volumes:
   keystone-data:
-  keystone-js-data:

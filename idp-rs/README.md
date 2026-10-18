@@ -1,8 +1,6 @@
-# `idp-rs` — Rust Keystone IdP (strangler)
+# `idp-rs` — Keystone IdP (Rust)
 
-Rust rewrite of the Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15). Ported so far: boot gates, keys, users, the authorization-code flow, the login UI, IdP sessions, RP-initiated logout and token revocation.
-
-**Compose still defaults to JS `idp/`.** This workspace is additive only.
+The Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15): boot gates, keys, users, the authorization-code flow, the login UI, IdP sessions, RP-initiated logout, token revocation and first-run setup. It is the one Keystone IdP; the original JavaScript implementation has been retired. The parenthetical "JS parity" / "port of …" notes below record where each piece came from.
 
 ## Layout
 
@@ -55,32 +53,30 @@ cargo run -p keystone-idp
 | Job | What it checks |
 |-----|----------------|
 | `rust-idp` | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test`, negative boot gates |
-| `parity (js)` / `parity (rust)` | The same black-box scripts against each IdP, with the real demo app in front |
+| `e2e` | The black-box scripts against the IdP, with the real demo app in front |
 
-`.github/workflows/security.yml` adds `rust (idp-rs)`: `cargo audit --deny warnings` (RustSec), next to gitleaks and `npm audit` for the JS that still ships.
+`.github/workflows/security.yml` adds `rust (idp-rs)`: `cargo audit --deny warnings` (RustSec), next to gitleaks and `npm audit` for the demo app.
 
-### Parity harness
+### e2e scripts
 
-Each `parity` row starts one IdP on `localhost:3000` and the unmodified demo app on `localhost:8080` (wired like compose, `IDP_INTERNAL_URL` for the back channel), then runs:
+The `e2e` job starts the IdP on `localhost:3000` and the unmodified demo app on `localhost:8080` (wired like compose, `IDP_INTERNAL_URL` for the back channel), then runs:
 
 | Script | Covers |
 |--------|--------|
 | `scripts/oidc-walkthrough.sh` | discovery → `/auth` → CSRF-protected login → code → token → UserInfo |
 | `scripts/demo-e2e.sh` | openid-client with PKCE: sign in, SSO on a second sign-in, logout with confirmation, IdP session gone |
-| `scripts/check-first-run.sh` | Rust only: no users → setup code in the log → `/setup` creates the admin → they sign in |
-| `scripts/check-persistence.sh` | a signed-in session survives an IdP restart (own IdP on port 3100; `IDP_BIN` selects Rust) |
+| `scripts/check-first-run.sh` | no users → setup code in the log → `/setup` creates the admin → they sign in |
+| `scripts/check-persistence.sh` | a signed-in session survives an IdP restart (own IdP on port 3100; `IDP_BIN` is the binary) |
 | `scripts/check-throttle.sh` | brute-force lockout (429). Runs last: it locks the runner's IP |
 
-The scripts only speak HTTP, so they cannot tell the implementations apart; a behavior difference shows up as one row failing.
-
-**A slice is "parity green" when** its PR adds or extends a script (or an assertion in one) for the behavior it ports, and both `parity` rows pass. Rust unit and HTTP tests in `cargo test` cover the detail that black-box scripts can't reach (rejection paths, cookie attributes, races).
+The scripts only speak HTTP, so they stayed implementation-agnostic: they were the JS↔Rust parity harness while both shipped, and they are the regression suite now. Rust unit and HTTP tests in `cargo test` cover the detail black-box scripts can't reach (rejection paths, cookie attributes, races).
 
 
 ### Run locally
 
 ```bash
-# terminal 1: one IdP (Rust shown; JS is `cd idp && node src/index.js`)
-cd idp-rs && KEYSTONE_DEV=1 ISSUER=http://localhost:3000   KEYSTONE_DEMO_PASSWORD=test-password-ok DEMO_CLIENT_SECRET=ci-test-client-secret   USERS_FILE=../idp/config/users.json cargo run -p keystone-idp
+# terminal 1: the IdP
+cd idp-rs && KEYSTONE_DEV=1 ISSUER=http://localhost:3000   KEYSTONE_DEMO_PASSWORD=test-password-ok DEMO_CLIENT_SECRET=ci-test-client-secret   USERS_FILE=../fixtures/users.json cargo run -p keystone-idp
 # terminal 2: the demo app
 cd demo-app && ISSUER=http://localhost:3000 IDP_INTERNAL_URL=http://127.0.0.1:3000   CLIENT_SECRET=ci-test-client-secret KEYSTONE_DEV=1 node src/index.js
 # terminal 3

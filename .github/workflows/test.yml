@@ -5,24 +5,20 @@ on:
 
 jobs:
   unit:
-    name: unit (${{ matrix.dir }})
+    name: unit (demo-app)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dir: [idp, demo-app]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: ${{ matrix.dir }}/package-lock.json
+          cache-dependency-path: demo-app/package-lock.json
       - name: Install
-        working-directory: ${{ matrix.dir }}
+        working-directory: demo-app
         run: npm ci
       - name: Test
-        working-directory: ${{ matrix.dir }}
+        working-directory: demo-app
         env:
           KEYSTONE_DEMO_PASSWORD: test-password-ok
           DEMO_CLIENT_SECRET: ci-test-client-secret
@@ -35,55 +31,6 @@ jobs:
             exit 1
           fi
           node --test "${tests[@]}"
-
-  integration:
-    name: integration (real OIDC flow)
-    runs-on: ubuntu-latest
-    env:
-      KEYSTONE_DEMO_PASSWORD: test-password-ok
-      DEMO_CLIENT_SECRET: ci-test-client-secret
-      ISSUER: http://127.0.0.1:3000
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: idp/package-lock.json
-      - name: Install IdP
-        working-directory: idp
-        run: npm ci
-
-      - name: Start IdP
-        working-directory: idp
-        run: |
-          node src/index.js > /tmp/idp.log 2>&1 &
-          echo $! > /tmp/idp.pid
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/healthz > /dev/null; then
-              echo "IdP up after ${i}s"; exit 0
-            fi
-            sleep 1
-          done
-          echo "IdP did not become healthy" >&2; cat /tmp/idp.log >&2; exit 1
-
-      # Drives discovery, the authorization-code flow with a CSRF-protected
-      # login, token exchange and UserInfo against a real running IdP.
-      - name: OIDC authorization-code walkthrough
-        run: bash scripts/oidc-walkthrough.sh
-
-      - name: Login throttle locks out a brute-force run
-        run: bash scripts/check-throttle.sh
-
-      # Manages its own IdP on a spare port, so it does not disturb the one above.
-      - name: A signed-in session survives an IdP restart
-        run: bash scripts/check-persistence.sh
-
-      - name: Stop IdP
-        if: always()
-        run: |
-          [ -f /tmp/idp.pid ] && kill "$(cat /tmp/idp.pid)" || true
-          echo "--- IdP log ---"; cat /tmp/idp.log || true
 
   rust-idp:
     runs-on: ubuntu-latest
@@ -112,16 +59,12 @@ jobs:
       - name: Negative boot gates
         run: ./scripts/negative-boot.sh
 
-  # The same black-box scripts against both IdPs, with the real demo app in
-  # front. A Rust slice is "parity green" when its row passes here for the
-  # behavior it ports. See idp-rs/README.md.
-  parity:
-    name: parity (${{ matrix.idp }})
+  # End-to-end: the black-box scripts against the IdP with the real demo app in
+  # front. The scripts only speak HTTP, so they stay implementation-agnostic;
+  # they were the parity harness while the JS IdP shipped (#25) and are the
+  # regression suite now that it is retired (#24 phase 3). See idp-rs/README.md.
+  e2e:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        idp: [js, rust]
     env:
       KEYSTONE_DEV: "1"
       KEYSTONE_DEMO_PASSWORD: test-password-ok
@@ -133,31 +76,22 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: |
-            idp/package-lock.json
-            demo-app/package-lock.json
+          cache-dependency-path: demo-app/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
-        if: matrix.idp == 'rust'
       - uses: Swatinem/rust-cache@v2
-        if: matrix.idp == 'rust'
         with:
           workspaces: idp-rs
 
       - name: Build Rust IdP
-        if: matrix.idp == 'rust'
         working-directory: idp-rs
         run: cargo build -p keystone-idp
 
-      - name: Start IdP (${{ matrix.idp }})
+      - name: Start IdP
         env:
           DATA_DIR: ${{ runner.temp }}/keystone-data
-          USERS_FILE: ${{ github.workspace }}/idp/config/users.json
+          USERS_FILE: ${{ github.workspace }}/fixtures/users.json
         run: |
-          if [ "${{ matrix.idp }}" = js ]; then
-            (cd idp && npm ci && node src/index.js > "$RUNNER_TEMP/idp.log" 2>&1 &)
-          else
-            idp-rs/target/debug/keystone-idp > "$RUNNER_TEMP/idp.log" 2>&1 &
-          fi
+          idp-rs/target/debug/keystone-idp > "$RUNNER_TEMP/idp.log" 2>&1 &
           for i in $(seq 1 60); do
             curl -fsS http://localhost:3000/healthz > /dev/null && { echo "IdP up after ${i}s"; exit 0; }
             sleep 1
@@ -187,12 +121,11 @@ jobs:
       # Manages its own IdP on a spare port, so it does not disturb the one above.
       - name: A signed-in session survives an IdP restart
         env:
-          IDP_BIN: ${{ matrix.idp == 'rust' && format('{0}/idp-rs/target/debug/keystone-idp', github.workspace) || '' }}
+          IDP_BIN: ${{ github.workspace }}/idp-rs/target/debug/keystone-idp
         run: bash scripts/check-persistence.sh
 
-      # Rust only (the JS IdP has no setup mode). Own IdP on a spare port.
+      # Own IdP on a spare port.
       - name: First run creates the admin from the UI
-        if: matrix.idp == 'rust'
         env:
           IDP_BIN: ${{ github.workspace }}/idp-rs/target/debug/keystone-idp
         run: bash scripts/check-first-run.sh

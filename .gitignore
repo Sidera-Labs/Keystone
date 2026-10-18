@@ -1,7 +1,6 @@
 node_modules/
 .env
 data/
-idp/data/
 demo-app/data/
 idp-rs/data/
 *.log

@@ -39,7 +39,7 @@ export PORT=3999
 # The demo password is optional (first-run setup needs none), but a user
 # without its own password_hash cannot boot without it.
 run_expect_fail "empty demo password with a user that needs it" \
-  KEYSTONE_DEMO_PASSWORD= USERS_FILE=../idp/config/users.json \
+  KEYSTONE_DEMO_PASSWORD= USERS_FILE=../fixtures/users.json \
   DEMO_CLIENT_SECRET=unique-client-secret KEYSTONE_DEV=0
 
 run_expect_fail "denylisted demo password" \

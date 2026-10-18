@@ -29,25 +29,21 @@ jobs:
             detect --source /src --verbose --redact --exit-code 1
 
   npm-audit:
-    name: js (${{ matrix.workspace }})
+    name: js (demo-app)
     needs: gitleaks
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        workspace: [idp, demo-app]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: ${{ matrix.workspace }}/package-lock.json
+          cache-dependency-path: demo-app/package-lock.json
       - name: Install dependencies
-        working-directory: ${{ matrix.workspace }}
+        working-directory: demo-app
         run: npm ci --ignore-scripts
       - name: npm audit (moderate and above)
-        working-directory: ${{ matrix.workspace }}
+        working-directory: demo-app
         run: npm audit --audit-level=moderate
 
   cargo-audit:

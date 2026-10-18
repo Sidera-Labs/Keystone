@@ -1,15 +1,6 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directory: /idp
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      idp-dependencies:
-        patterns: ["*"]
-
-  - package-ecosystem: npm
     directory: /demo-app
     schedule:
       interval: weekly
@@ -20,11 +11,6 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: docker
-    directory: /idp
     schedule:
       interval: weekly
 

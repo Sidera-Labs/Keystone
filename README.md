@@ -2,20 +2,20 @@
 
 Self-hosted identity provider for your own SSO.
 
-Keystone v1 is a local OpenID Connect (OIDC) authorization server, written in Rust ([`idp-rs/`](idp-rs/README.md)). The original JavaScript IdP in `idp/` is still in the repo as a fallback until it is retired. It stores users on this machine, shows a login page, and issues tokens for a bundled demo app. It is not a toolkit for attacking or probing other identity providers.
+Keystone v1 is a local OpenID Connect (OIDC) authorization server, written in Rust ([`idp-rs/`](idp-rs/README.md)). It stores users on this machine, shows a login page, and issues tokens for a bundled demo app. It is not a toolkit for attacking or probing other identity providers.
 
 SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak OIDC.
 
 ## What v1 does
 
-- Local username/password users (`idp/config/users.json`)
+- Local username/password users, stored on the data volume
 - OIDC discovery, authorization-code flow, ID token, and UserInfo
 - Signing keys generated at first boot and served as JWKS; JWT signing via [`josekit`](https://crates.io/crates/josekit) (no hand-rolled JWT crypto)
 - Single sign-on across sign-ins, RP-initiated logout with confirmation, and token revocation
 - Demo relying party that logs in, shows verified claims, and has **Log out** (RP session + IdP end-session)
 - Brute-force throttle on the login form, CSRF-protected sign-in, and constant-time credential checks
 - Durable state: sessions, codes and tokens in SQLite on the data volume, so a restart does not sign everyone out
-- `npm run user` (in `idp/`) to add users and set passwords without hand-editing JSON
+- `keystone-idp user` CLI to add users and set passwords without hand-editing JSON
 - Optional HTTPS profile behind Caddy
 
 ## Run with Docker Compose
@@ -62,11 +62,12 @@ image keeps its old ownership and the IdP will fail to write its keys --
 so the signing key, and every token signed with it, stays valid. It does not
 read the JS `state.db`, so everyone signs in once more after the switch.
 Users now live on the volume (`/data/users.json`) rather than in the image, so
-the first start after upgrading opens first-run setup. To bring over an
-existing `idp/config/users.json` instead, copy it in before the first sign-in:
+the first start after upgrading opens first-run setup. To keep your existing
+users instead, copy your old `users.json` onto the volume before the first
+sign-in:
 
 ```bash
-docker compose exec -T idp sh -c 'cat > /data/users.json && chmod 600 /data/users.json' < idp/config/users.json
+docker compose exec -T idp sh -c 'cat > /data/users.json && chmod 600 /data/users.json' < users.json
 docker compose restart idp
 ```
 
@@ -80,27 +81,26 @@ out Linux.
 
 ## Managing users
 
-`idp/config/users.json` is the user list. Edit it with the CLI rather than by
-hand -- it generates the bcrypt hash, rejects placeholder and short passwords,
-and writes atomically.
+Users live on the data volume (`/data/users.json` under compose). Edit the
+file with the built-in CLI rather than by hand -- it generates the bcrypt
+hash, rejects placeholder and short passwords, and writes atomically. The IdP
+reads `users.json` at boot, so restart it after a change.
+
+```bash
+docker compose exec idp keystone-idp user list
+docker compose exec idp keystone-idp user add ann --email ann@example.com --name "Ann Example" --email-verified
+docker compose exec idp keystone-idp user passwd ann
+docker compose exec idp keystone-idp user remove ann
+docker compose restart idp
+```
+
+Without Docker, point `USERS_FILE` at the same file the IdP reads and run the
+binary directly:
 
 ```bash
 cd idp-rs
-export USERS_FILE=../idp/config/users.json
-cargo run -q -p keystone-idp -- user list
-cargo run -q -p keystone-idp -- user add ann --email ann@example.com --name "Ann Example" --email-verified
-cargo run -q -p keystone-idp -- user passwd ann
-cargo run -q -p keystone-idp -- user remove ann
-docker compose restart idp   # the IdP reads users.json at boot
+USERS_FILE=./data/users.json cargo run -q -p keystone-idp -- user list
 ```
-
-Under compose the users file is on the data volume, so run the CLI in the
-container instead: `docker compose exec idp keystone-idp user add ann`, then
-`docker compose restart idp`.
-
-The same commands work as `npm run user ...` in `idp/` (the JS CLI) until it
-is retired; both write the same file format and bcrypt hashes either IdP
-accepts.
 
 The password is prompted for with echo off, or taken from
 `KEYSTONE_NEW_PASSWORD` when stdin is not a terminal. It is never passed as an
@@ -120,7 +120,7 @@ compose), all at mode 0600:
 | `jwks.json` | Signing key |
 | `cookie-keys.txt` | Cookie signing keys |
 | `keystone.db` (+ `-wal`, `-shm`) | Sessions, interactions, authorization codes, tokens |
-| `state.db` | The JS IdP's state, if it ever ran on this volume; unused by Rust |
+| `state.db` | Left by the old JS IdP on an upgraded volume; unused, safe to delete |
 
 `keystone.db` is SQLite (bundled into the binary, so there is no system
 library to match) in WAL mode. Expired rows are pruned every 10 minutes and
@@ -149,46 +149,27 @@ and client address from `X-Forwarded-*`. Only set it when something really is
 in front: otherwise a client can spoof its own address and hand itself a fresh
 login-throttle bucket per request.
 
-## JS IdP (fallback)
-
-The previous JavaScript IdP stays runnable beside the Rust one until it is
-retired:
-
-```bash
-docker compose --profile js up --build
-```
-
-| | Rust (default) | JS (`js` profile) |
-| --- | --- | --- |
-| IdP | http://localhost:3000 | http://127.0.0.1:3001 |
-| Demo app | http://localhost:8080 | http://127.0.0.1:8081 |
-
-The JS stack uses `127.0.0.1` on purpose: browsers scope cookies by host, not
-by port, so the two stacks' sign-ins stay apart. It uses the same `.env`
-secrets and boot gates and keeps its own `keystone-js-data` volume, so the two
-never write one data dir at once. A `keystone-rs-data` volume left over from
-the earlier `rust` preview profile is no longer used; `docker volume rm` it.
-
 ## Run without Docker
 
-This runs the JS IdP; for the Rust one, see [`idp-rs/README.md`](idp-rs/README.md#run-locally). Needs Node.js 22+.
+The IdP needs a Rust toolchain; the demo app needs Node.js 22+. See
+[`idp-rs/README.md`](idp-rs/README.md#run-locally) for the IdP's own options.
 
 ```bash
 export KEYSTONE_DEMO_PASSWORD='your-lab-password'
 export DEMO_CLIENT_SECRET='your-lab-secret'   # or KEYSTONE_DEV=1 with local-demo-secret
 
-# terminal 1
-cd idp
-npm install
-ISSUER=http://localhost:3000 npm start
+# terminal 1 -- the IdP
+cd idp-rs
+ISSUER=http://localhost:3000 cargo run -p keystone-idp
 
-# terminal 2
+# terminal 2 -- the demo app
 cd demo-app
 npm install
 npm start
 ```
 
-Same URLs and demo user as above.
+With no users yet the IdP opens first-run setup (the setup code is printed to
+its log); create the first admin, then sign in. Same URLs as above.
 
 ## OIDC curl walkthrough
 
@@ -258,7 +239,7 @@ curl -sS -H "Authorization: Basic ${BASIC}" \
   http://127.0.0.1:3000/token
 ```
 
-The JSON includes `id_token` and `access_token`. oidc-provider signs the ID token with the runtime JWKS key.
+The JSON includes `id_token` and `access_token`. The IdP signs the ID token with the runtime JWKS key.
 
 ### 5. UserInfo
 
@@ -293,13 +274,11 @@ After a successful login the demo app shows **Log out**. That clears the RP sess
 ## Layout
 
 ```
-idp-rs/              OIDC provider (Rust: axum + josekit), the compose default
-idp/                 Previous JS IdP (express + oidc-provider), compose profile `js`
-idp/bin/             User-management CLI
+idp-rs/              OIDC provider (Rust: axum + josekit) and the `keystone-idp user` CLI
 demo-app/            Relying party (express + openid-client)
+fixtures/            Seed users.json the e2e scripts sign in against
 scripts/             curl OIDC walkthrough, demo-app end-to-end, login-throttle check
 docker-compose.yml       IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
-                         (profile `js`: JS IdP on 3001, its demo on 8081)
 docker-compose.tls.yml   Optional Caddy TLS overlay (3443 / 8443)
 Caddyfile                Reverse proxy config for that overlay
 ```
@@ -339,14 +318,18 @@ placeholder denylist, and automatic certificate management for a real domain
 Pushes to `main` and pull requests run [`.github/workflows/security.yml`](.github/workflows/security.yml). These jobs do not need GitHub Advanced Security.
 
 1. **gitleaks** — scans the repo for committed secrets (keys, tokens, passwords). This job runs first.
-2. **npm audit** — after gitleaks, runs in `idp/` and `demo-app/`. Both packages commit a `package-lock.json`, so CI installs with `npm ci --ignore-scripts` and fails on **moderate** or worse (`npm audit --audit-level=moderate`). Dependabot opens weekly update PRs for npm, Actions, and the base images.
+2. **npm audit** — after gitleaks, runs in `demo-app/`, which commits a `package-lock.json`, so CI installs with `npm ci --ignore-scripts` and fails on **moderate** or worse (`npm audit --audit-level=moderate`).
+3. **cargo audit** — checks `idp-rs` against the RustSec advisory database (`--deny warnings`).
+
+Dependabot opens weekly update PRs for npm, cargo, Actions, and the base images.
 
 This is SAST only: no DAST, exploit payloads, or live scanning. See the Actions tab for reports.
 
 `.github/workflows/test.yml` runs alongside it:
 
-1. **unit** — `node --test` in each package.
-2. **integration** — boots the IdP and runs `scripts/oidc-walkthrough.sh` (discovery, authorization code, CSRF login, token exchange, UserInfo) plus `scripts/check-throttle.sh`, which fails the build if a brute-force run is not locked out.
+1. **unit (demo-app)** — `node --test` for the relying party.
+2. **rust-idp** — `cargo fmt --check`, `clippy -D warnings`, `cargo test`, and the negative-boot gates.
+3. **e2e** — starts the Rust IdP with the real demo app in front and runs the black-box scripts: the OIDC walkthrough, demo-app sign-in / SSO / logout, a signed-in session surviving a restart, first-run setup, and the brute-force lockout.
 
 ## License
 
