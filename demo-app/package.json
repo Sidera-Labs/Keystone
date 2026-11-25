@@ -9,13 +9,15 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test src"
+    "test": "node --test src/*.test.js"
   },
   "dependencies": {
-    "express": "^4.21.2",
+    "express": "^4.22.3",
     "openid-client": "^6.6.2"
   },
   "overrides": {
-    "qs": "^6.16.0"
+    "proxy-addr": "^2.0.8",
+    "body-parser": "^1.20.9",
+    "qs": "^6.17.1"
   }
 }
