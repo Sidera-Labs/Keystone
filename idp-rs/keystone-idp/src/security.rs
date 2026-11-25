@@ -57,6 +57,22 @@ Set a unique password in the environment; the IdP will not boot with a shipped p
     Ok(())
 }
 
+/// Minimum production strength heuristic, not an entropy estimate. Generate
+/// secrets randomly; length alone does not make a predictable value safe.
+fn assert_production_strength(secret: &str, name: &str) -> Result<(), SecurityError> {
+    let distinct = secret
+        .chars()
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    if secret.chars().filter(|c| !c.is_whitespace()).count() < 32 || distinct < 8 {
+        return Err(SecurityError(format!(
+            "{name} is weak: production requires at least 32 non-whitespace characters \
+             and 8 distinct characters; generate a unique random secret"
+        )));
+    }
+    Ok(())
+}
+
 /// Fail if client secret is missing; reject shipped placeholder unless labeled dev
 /// (JS `assertClientSecret`).
 pub fn assert_client_secret(secret: &str, dev: bool) -> Result<(), SecurityError> {
@@ -69,6 +85,9 @@ pub fn assert_client_secret(secret: &str, dev: bool) -> Result<(), SecurityError
 Set a unique secret, or KEYSTONE_DEV=1 for a labeled local-dev profile only."
                 .into(),
         ));
+    }
+    if !dev {
+        assert_production_strength(secret, "DEMO_CLIENT_SECRET")?;
     }
     Ok(())
 }
@@ -84,6 +103,9 @@ pub fn assert_boot_secrets(
 ) -> Result<(), SecurityError> {
     if !demo_password.is_empty() {
         assert_demo_password(demo_password)?;
+        if !dev {
+            assert_production_strength(demo_password, "KEYSTONE_DEMO_PASSWORD")?;
+        }
     }
     assert_client_secret(client_secret, dev)?;
     Ok(())
@@ -123,11 +145,44 @@ mod tests {
     }
 
     #[test]
+    fn production_refuses_weak_client_secrets() {
+        for secret in [
+            "short",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "01234567                                ",
+        ] {
+            assert!(assert_client_secret(secret, false).is_err());
+        }
+        assert!(assert_client_secret("0123456789abcdef0123456789abcdef", false).is_ok());
+        assert!(assert_client_secret(
+            "0123456789abcdef0123456789abcdef".trim_end_matches('f'),
+            false
+        )
+        .is_err());
+        assert!(assert_client_secret("short", true).is_ok());
+    }
+
+    #[test]
+    fn production_refuses_weak_optional_demo_password() {
+        let client = "0123456789abcdef0123456789abcdef";
+        assert!(assert_boot_secrets("short", client, false).is_err());
+        assert!(assert_boot_secrets("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", client, false).is_err());
+        assert!(assert_boot_secrets("correct-horse-production-password-42", client, false).is_ok());
+        assert!(assert_boot_secrets("", client, false).is_ok());
+        assert!(assert_boot_secrets("short", client, true).is_ok());
+    }
+
+    #[test]
     fn boot_secrets_all_or_nothing() {
         assert!(assert_boot_secrets("changeme", "ok-secret", false).is_err());
         assert!(assert_boot_secrets("ok-pass", "local-demo-secret", false).is_err());
         assert!(assert_boot_secrets("ok-pass", "local-demo-secret", true).is_ok());
-        assert!(assert_boot_secrets("ok-pass", "unique-client-secret", false).is_ok());
-        assert!(assert_boot_secrets("", "unique-client-secret", false).is_ok());
+        assert!(assert_boot_secrets(
+            "correct-horse-production-password-42",
+            "0123456789abcdef0123456789abcdef",
+            false
+        )
+        .is_ok());
+        assert!(assert_boot_secrets("", "0123456789abcdef0123456789abcdef", false).is_ok());
     }
 }

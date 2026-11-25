@@ -10,31 +10,7 @@ import {
   usesSecureCookies,
 } from './session-cookie.js';
 
-function isDevProfile() {
-  const v = String(process.env.KEYSTONE_DEV || '').trim().toLowerCase();
-  return v === '1' || v === 'true' || v === 'yes';
-}
-
-const CLIENT_SECRET_DENYLIST = new Set([
-  'local-demo-secret',
-  'changeme',
-  'secret',
-  'password',
-  'client-secret',
-]);
-
-function assertClientSecret(secret) {
-  const value = String(secret || '');
-  if (!value) {
-    throw new Error('CLIENT_SECRET is required');
-  }
-  if (CLIENT_SECRET_DENYLIST.has(value) && !isDevProfile()) {
-    throw new Error(
-      'CLIENT_SECRET is a shipped placeholder (local-demo-secret). '
-      + 'Set a unique secret, or KEYSTONE_DEV=1 for a labeled local-dev profile only.',
-    );
-  }
-}
+import { assertClientSecret, isDevProfile } from './security.js';
 
 assertClientSecret(process.env.CLIENT_SECRET || '');
 

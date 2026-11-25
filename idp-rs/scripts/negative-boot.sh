@@ -5,11 +5,12 @@ cd "$(dirname "$0")/.."
 
 run_expect_fail() {
   local name="$1"
-  shift
+  local expected="$2"
+  shift 2
   echo "== negative boot: $name =="
   set +e
   # Short timeout: must fail before bind; if it hangs listening, we fail the check.
-  output=$(timeout 5s env "$@" cargo run -q -p keystone-idp 2>&1)
+  output=$(timeout 5s env "$@" "$binary" 2>&1)
   status=$?
   set -e
   if [[ "$status" -eq 0 ]]; then
@@ -27,28 +28,62 @@ run_expect_fail() {
     echo "$output" >&2
     exit 1
   fi
-  echo "ok: exited $status with boot refused"
+  if ! grep -qF "$expected" <<<"$output"; then
+    echo "wrong refusal reason for $name (expected $expected)" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+  echo "ok: exited $status with boot refused ($expected)"
 }
 
 # Build once
 cargo build -q -p keystone-idp
+binary="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/keystone-idp"
+# Isolate generated keys/state from the operator and other test runs.
+boot_dir=$(mktemp -d)
+trap 'rm -rf "$boot_dir"' EXIT
+export DATA_DIR="$boot_dir"
+export USERS_FILE="$boot_dir/users.json"
+strong_secret=0123456789abcdef0123456789abcdef
+strong_password=correct-horse-production-password-42
 
 export ISSUER=http://localhost:3000
 export PORT=3999
 
 # The demo password is optional (first-run setup needs none), but a user
 # without its own password_hash cannot boot without it.
-run_expect_fail "empty demo password with a user that needs it" \
+run_expect_fail "empty demo password with a user that needs it" "users:" \
   KEYSTONE_DEMO_PASSWORD= USERS_FILE=../fixtures/users.json \
-  DEMO_CLIENT_SECRET=unique-client-secret KEYSTONE_DEV=0
+  DEMO_CLIENT_SECRET="$strong_secret" KEYSTONE_DEV=0
 
-run_expect_fail "denylisted demo password" \
-  KEYSTONE_DEMO_PASSWORD=changeme DEMO_CLIENT_SECRET=unique-client-secret KEYSTONE_DEV=0
+run_expect_fail "denylisted demo password" "KEYSTONE_DEMO_PASSWORD" \
+  KEYSTONE_DEMO_PASSWORD=changeme DEMO_CLIENT_SECRET="$strong_secret" KEYSTONE_DEV=0
 
-run_expect_fail "missing client secret" \
-  KEYSTONE_DEMO_PASSWORD=correct-horse-lab-only DEMO_CLIENT_SECRET= KEYSTONE_DEV=0
+run_expect_fail "missing client secret" "DEMO_CLIENT_SECRET is required" \
+  KEYSTONE_DEMO_PASSWORD="$strong_password" DEMO_CLIENT_SECRET= KEYSTONE_DEV=0
 
-run_expect_fail "placeholder client secret outside KEYSTONE_DEV" \
-  KEYSTONE_DEMO_PASSWORD=correct-horse-lab-only DEMO_CLIENT_SECRET=local-demo-secret KEYSTONE_DEV=0
+run_expect_fail "placeholder client secret outside KEYSTONE_DEV" "shipped placeholder" \
+  KEYSTONE_DEMO_PASSWORD="$strong_password" DEMO_CLIENT_SECRET=local-demo-secret KEYSTONE_DEV=0
+
+run_expect_fail "unset KEYSTONE_DEV rejects known secret" "shipped placeholder" \
+  -u KEYSTONE_DEV KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=local-demo-secret
+
+run_expect_fail "empty KEYSTONE_DEV rejects known secret" "shipped placeholder" \
+  KEYSTONE_DEV= KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=local-demo-secret
+
+run_expect_fail "unset KEYSTONE_DEV rejects short client secret" "DEMO_CLIENT_SECRET is weak" \
+  -u KEYSTONE_DEV KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=short-secret
+
+run_expect_fail "empty KEYSTONE_DEV rejects short client secret" "DEMO_CLIENT_SECRET is weak" \
+  KEYSTONE_DEV= KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=short-secret
+
+run_expect_fail "unset KEYSTONE_DEV rejects low-diversity client secret" "DEMO_CLIENT_SECRET is weak" \
+  -u KEYSTONE_DEV KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+run_expect_fail "short production client secret" "DEMO_CLIENT_SECRET is weak" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=short-secret
+
+run_expect_fail "short production demo password" "KEYSTONE_DEMO_PASSWORD is weak" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD=short-password DEMO_CLIENT_SECRET="$strong_secret"
 
 echo "all negative boot cases passed"

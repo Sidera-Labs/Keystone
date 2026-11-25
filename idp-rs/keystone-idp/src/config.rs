@@ -31,7 +31,7 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(3000);
         let issuer = env::var("ISSUER").unwrap_or_else(|_| format!("http://localhost:{port}"));
-        let dev = env_flag("KEYSTONE_DEV");
+        let dev = dev_mode(env::var("KEYSTONE_DEV").ok().as_deref());
         let trust_proxy = env_flag("KEYSTONE_TRUST_PROXY");
         let setup_trust_gateway = env_flag("KEYSTONE_SETUP_TRUST_GATEWAY");
 
@@ -50,6 +50,11 @@ impl Config {
     }
 }
 
+/// Development is opt-in: only the exact values `1` and `true` enable it.
+fn dev_mode(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true"))
+}
+
 fn env_flag(name: &str) -> bool {
     matches!(
         env::var(name)
@@ -64,6 +69,25 @@ fn env_flag(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_requires_explicit_opt_in() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("garbage"),
+            Some("yes"),
+            Some("TRUE"),
+            Some(" 1 "),
+        ] {
+            assert!(!dev_mode(value), "unexpected dev mode for {value:?}");
+        }
+        for value in [Some("1"), Some("true")] {
+            assert!(dev_mode(value));
+        }
+    }
 
     #[test]
     fn http_config_has_no_secret_fields() {

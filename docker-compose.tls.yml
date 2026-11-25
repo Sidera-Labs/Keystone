@@ -26,6 +26,8 @@ services:
   idp:
     ports: !reset []
     environment:
+      # TLS never inherits the lab development opt-in.
+      KEYSTONE_DEV: "0"
       ISSUER: https://localhost:3443
       DEMO_REDIRECT_URI: https://localhost:8443/callback
       DEMO_POST_LOGOUT_URI: https://localhost:8443/
@@ -36,8 +38,11 @@ services:
   demo-app:
     ports: !reset []
     environment:
+      # TLS never inherits the lab development opt-in.
+      KEYSTONE_DEV: "0"
       ISSUER: https://localhost:3443
-      IDP_INTERNAL_URL: http://idp:3000
+      # Production never bypasses TLS checks for a private HTTP network hop.
+      IDP_INTERNAL_URL: ${IDP_INTERNAL_URL:?Supply a reachable HTTPS IdP back-channel URL and trusted TLS certificate}
       REDIRECT_URI: https://localhost:8443/callback
       POST_LOGOUT_URI: https://localhost:8443/
 

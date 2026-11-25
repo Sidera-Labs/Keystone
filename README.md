@@ -23,9 +23,8 @@ SAML is not in v1. A later release can add SAML 2.0 for apps that cannot speak O
 Compose publishes **loopback only**: `127.0.0.1:3000` (IdP) and `127.0.0.1:8080` (demo app).
 
 ```bash
-cp .env.example .env
-# optional: override DEMO_CLIENT_SECRET before anything other than this personal lab
-docker compose up --build
+# Explicit LOCAL LAB opt-in (do not use this .env for production):
+cp .env.example .env && docker compose up --build
 ```
 
 Then open the demo app at http://localhost:8080/ and click **Log in**.
@@ -47,7 +46,31 @@ username and password. The login page never pre-fills credentials.
 
 IdP discovery: http://localhost:3000/.well-known/openid-configuration
 
-`KEYSTONE_DEV=1` (default compose) is the labeled local-dev profile: it allows the shipped `local-demo-secret` client secret. Unset `KEYSTONE_DEV` and set a unique `DEMO_CLIENT_SECRET` before anything other than a personal lab. Secrets are not in git. Signing/cookie keys stay on the `keystone-data` volume.
+Development is **opt-in**: only exact `KEYSTONE_DEV=1` or `KEYSTONE_DEV=true`
+enables the local lab. Unset, empty, `0`, `false`, or any other value means
+production. `.env.example` explicitly opts into the loopback lab and its
+`local-demo-secret`; base Compose has **no client-secret fallback** and defaults
+to production. Do not copy the lab `.env` to a deployment.
+
+For production, remove the dev flag and supply `DEMO_CLIENT_SECRET` (also wired
+to the demo app's `CLIENT_SECRET`). Generate it with `openssl rand -hex 32` and
+store it securely, not in source. Boot rejects denylisted values and secrets
+with fewer than 32 non-whitespace characters or 8 distinct characters. The same
+production rule applies to an optional `KEYSTONE_DEMO_PASSWORD`; leave it empty
+for first-run setup or use per-user password hashes instead. This heuristic is
+not an entropy guarantee: use unique random secrets. Signing/cookie keys stay
+on the `keystone-data` volume. The TLS overlay forces `KEYSTONE_DEV=0` in **both**
+services even when the shell or `.env` requests dev; replace the lab secret
+before using TLS. TLS also requires an explicit `IDP_INTERNAL_URL` pointing to
+an HTTPS IdP origin reachable from the demo container with a trusted certificate.
+The old private `http://idp:3000` hop is dev-only and is not silently allowed in
+production; base Compose permits overriding it with `IDP_INTERNAL_URL` too.
+The localhost/internal-CA Caddy example is **not** a real-domain production
+configuration: arrange DNS, certificate trust and reachability before using it.
+Real-domain TLS/proxy deployment validation remains a separate release gate.
+
+Regression checks (Docker Compose v2 required; starts no containers):
+`python3 scripts/check-compose-production.py`.
 
 Stop with Ctrl+C, or `docker compose down`. Add `-v` only if you also want to wipe generated keys.
 
