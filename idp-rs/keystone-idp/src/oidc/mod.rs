@@ -1088,6 +1088,10 @@ mod parity_tests {
 
     /// A runtime with no users.json at all.
     fn unconfigured_state() -> AppState {
+        unconfigured_state_with(false, false)
+    }
+
+    fn unconfigured_state_with(trust_proxy: bool, setup_trust_gateway: bool) -> AppState {
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         std::env::remove_var("COOKIE_KEYS");
         let keys = load_key_material(dir.path()).unwrap();
@@ -1096,8 +1100,8 @@ mod parity_tests {
             port: 3000,
             issuer: "http://127.0.0.1:3000".into(),
             dev: true,
-            trust_proxy: false,
-            setup_trust_gateway: false,
+            trust_proxy,
+            setup_trust_gateway,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -1118,6 +1122,14 @@ mod parity_tests {
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
             csrf_from(&body_text(res).await)
+        }
+
+        async fn get_with_header(&mut self, uri: &str, name: &str, value: &str) -> Response {
+            self.send(
+                Request::builder().uri(uri).header(name, value),
+                Body::empty(),
+            )
+            .await
         }
 
         async fn submit_setup(&mut self, fields: &str) -> Response {
@@ -1189,6 +1201,115 @@ mod parity_tests {
             "even with the right code"
         );
         assert!(!state.is_configured());
+    }
+
+    #[tokio::test]
+    async fn setup_ignores_forwarded_headers_even_when_trust_proxy_is_on() {
+        // A non-local TCP peer must not pass /setup by spoofing a local
+        // address in any forwarded header, with the proxy flag on or off.
+        for trust_proxy in [false, true] {
+            for setup_trust_gateway in [false, true] {
+                let state = unconfigured_state_with(trust_proxy, setup_trust_gateway);
+                let mut remote = Browser::new(&state);
+                remote.peer = "10.0.0.5:40000".parse().unwrap();
+                for (name, value) in [
+                    ("x-forwarded-for", "127.0.0.1"),
+                    ("x-forwarded-for", "127.0.0.1, 10.0.0.5"),
+                    ("x-forwarded-for", "::1"),
+                    ("forwarded", "for=127.0.0.1"),
+                    ("x-real-ip", "127.0.0.1"),
+                ] {
+                    let res = remote.get_with_header("/setup", name, value).await;
+                    assert_eq!(
+                        res.status(),
+                        StatusCode::FORBIDDEN,
+                        "trust_proxy={trust_proxy} gateway={setup_trust_gateway} {name}={value}"
+                    );
+                }
+                let code = state.setup_code().unwrap();
+                let res = remote
+                    .send(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/setup")
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .header("x-forwarded-for", "127.0.0.1"),
+                        Body::from(setup_fields("x", &code, "ann", ADMIN_PW, ADMIN_PW)),
+                    )
+                    .await;
+                assert_eq!(
+                    res.status(),
+                    StatusCode::FORBIDDEN,
+                    "POST trust_proxy={trust_proxy} gateway={setup_trust_gateway}"
+                );
+                assert!(!state.is_configured());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_allows_a_genuine_loopback_peer() {
+        for trust_proxy in [false, true] {
+            let state = unconfigured_state_with(trust_proxy, false);
+            let mut browser = Browser::new(&state);
+            // A remote-looking X-Forwarded-For must not eject a real loopback peer.
+            let res = browser
+                .get_with_header("/setup", "x-forwarded-for", "10.0.0.5")
+                .await;
+            assert_eq!(res.status(), StatusCode::OK, "trust_proxy={trust_proxy}");
+
+            let mut v6 = Browser::new(&state);
+            v6.peer = "[::1]:50000".parse().unwrap();
+            assert_eq!(
+                v6.get("/setup").await.status(),
+                StatusCode::OK,
+                "ipv6 loopback trust_proxy={trust_proxy}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_trusts_the_container_gateway_only_as_the_real_peer() {
+        let on = unconfigured_state_with(true, true);
+        let off = unconfigured_state_with(true, false);
+        let remote: std::net::SocketAddr = "10.0.0.5:40000".parse().unwrap();
+
+        // The flag must not widen the allowlist to arbitrary non-loopback peers.
+        let mut stranger = Browser::new(&on);
+        stranger.peer = remote;
+        assert_eq!(stranger.get("/setup").await.status(), StatusCode::FORBIDDEN);
+
+        if let Some(gw) = on.local_setup_ips().first().copied() {
+            let gw_addr = std::net::SocketAddr::new(gw, 40000);
+            let mut via_gw = Browser::new(&on);
+            via_gw.peer = gw_addr;
+            assert_eq!(
+                via_gw.get("/setup").await.status(),
+                StatusCode::OK,
+                "real gateway peer {gw} should be accepted when the flag is on"
+            );
+
+            let mut via_gw_off = Browser::new(&off);
+            via_gw_off.peer = gw_addr;
+            assert_eq!(
+                via_gw_off.get("/setup").await.status(),
+                StatusCode::FORBIDDEN,
+                "real gateway peer {gw} should be refused when the flag is off"
+            );
+
+            // Spoofing the gateway (or loopback) in X-Forwarded-For is not enough.
+            let mut spoof = Browser::new(&on);
+            spoof.peer = remote;
+            let res = spoof
+                .get_with_header("/setup", "x-forwarded-for", &gw.to_string())
+                .await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        } else {
+            assert!(
+                off.local_setup_ips().is_empty(),
+                "the flag off must never invent a gateway"
+            );
+        }
     }
 
     #[tokio::test]

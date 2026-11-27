@@ -2,8 +2,10 @@
 //! "create the first admin" form instead of refusing to boot.
 //!
 //! Two locks keep a stranger from claiming the IdP first: the request must
-//! come from this machine, and it must carry the one-time setup code the IdP
-//! printed to its log at boot. Wrong codes count against the login throttle.
+//! come from this machine (the TCP peer address; forwarded headers are
+//! ignored even when `KEYSTONE_TRUST_PROXY` is set), and it must carry the
+//! one-time setup code the IdP printed to its log at boot. Wrong codes count
+//! against the login throttle.
 //! The code is consumed atomically when the admin is written, so two racing
 //! submissions cannot both create one; once a user exists, `/setup` is gone.
 
@@ -18,7 +20,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::interaction::{client_ip, html};
+use super::interaction::html;
 use super::session::append_cookie;
 use super::state::AppState;
 use crate::csrf::{csrf_cookie_at, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
@@ -49,8 +51,11 @@ pub fn setup_redirect(return_to: Option<&str>) -> Response {
     .into_response()
 }
 
-fn peer_ip(state: &AppState, headers: &HeaderMap, peer: Peer) -> Option<IpAddr> {
-    client_ip(state, headers, peer).parse().ok()
+/// TCP peer for the first-run locality check. Forwarded headers are ignored
+/// even when `KEYSTONE_TRUST_PROXY` is set, so a spoofed
+/// `X-Forwarded-For: 127.0.0.1` cannot satisfy this gate.
+fn socket_peer_ip(peer: Peer) -> Option<IpAddr> {
+    peer.map(|Extension(ConnectInfo(addr))| addr.ip())
 }
 
 fn form_response(
@@ -69,11 +74,11 @@ fn form_response(
 }
 
 /// Common gate: 404 once configured, 403 unless from this machine.
-fn gate(state: &AppState, headers: &HeaderMap, peer: Peer) -> Result<IpAddr, Box<Response>> {
+fn gate(state: &AppState, peer: Peer) -> Result<IpAddr, Box<Response>> {
     if state.is_configured() {
         return Err(Box::new(html(StatusCode::NOT_FOUND, error_page(DONE))));
     }
-    match peer_ip(state, headers, peer) {
+    match socket_peer_ip(peer) {
         Some(ip) if state.is_local(Some(ip)) => Ok(ip),
         _ => Err(Box::new(html(StatusCode::FORBIDDEN, error_page(NOT_LOCAL)))),
     }
@@ -88,10 +93,9 @@ pub struct SetupQuery {
 pub async fn get_setup(
     State(state): State<AppState>,
     peer: Peer,
-    headers: HeaderMap,
     Query(q): Query<SetupQuery>,
 ) -> Response {
-    if let Err(res) = gate(&state, &headers, peer) {
+    if let Err(res) = gate(&state, peer) {
         return *res;
     }
     let return_to = safe_return(q.return_to.as_deref());
@@ -115,7 +119,7 @@ pub async fn post_setup(
     headers: HeaderMap,
     Form(form): Form<SetupForm>,
 ) -> Response {
-    let ip = match gate(&state, &headers, peer) {
+    let ip = match gate(&state, peer) {
         Ok(ip) => ip,
         Err(res) => return *res,
     };

@@ -276,8 +276,16 @@ impl OidcRuntime {
 
     /// Whether a client address counts as this machine (loopback, plus the
     /// container's gateway when `KEYSTONE_SETUP_TRUST_GATEWAY` is set).
+    /// `/setup` passes the TCP peer here, never a forwarded header.
     pub fn is_local(&self, ip: Option<IpAddr>) -> bool {
         ip.is_some_and(|ip| ip.is_loopback() || self.local_ips.contains(&ip))
+    }
+
+    /// Extra `/setup` allowlist entries (the default gateway when that flag
+    /// is on). Test-only: production callers use [`Self::is_local`].
+    #[cfg(test)]
+    pub fn local_setup_ips(&self) -> &[IpAddr] {
+        &self.local_ips
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, StateDb> {

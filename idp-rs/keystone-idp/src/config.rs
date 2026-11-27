@@ -16,7 +16,8 @@ pub struct Config {
     /// `KEYSTONE_TRUST_PROXY`: take the client address from `X-Forwarded-For`.
     pub trust_proxy: bool,
     /// `KEYSTONE_SETUP_TRUST_GATEWAY`: first-run setup also accepts the
-    /// container's default gateway (compose publishes on host loopback only).
+    /// container's default gateway as a TCP peer (compose publishes on host
+    /// loopback only). Never compared against forwarded headers.
     pub setup_trust_gateway: bool,
 }
 

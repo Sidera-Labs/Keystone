@@ -39,7 +39,11 @@ if curl -fsS "$ISSUER/healthz" > /dev/null 2>&1; then
 fi
 
 echo "== Boot with no users and no KEYSTONE_DEMO_PASSWORD"
+# TRUST_PROXY is on so this script also checks that forwarded headers cannot
+# change /setup locality: this process is on loopback, so /setup must still
+# be served even when a client sends X-Forwarded-For.
 env -u KEYSTONE_DEMO_PASSWORD \
+  KEYSTONE_TRUST_PROXY=1 \
   ISSUER="$ISSUER" PORT="$PORT" DATA_DIR="$DATA_DIR" USERS_FILE="$DATA_DIR/users.json" \
   "$IDP_BIN" > "$DATA_DIR/idp.log" 2>&1 &
 PID="$!"
@@ -58,6 +62,12 @@ echo "== / leads to setup"
 curl -sS -D "$HDRS" -o /dev/null --max-redirs 0 "$ISSUER/"
 grep -qi '^location: /setup' "$HDRS" || fail "/ did not redirect to /setup"
 
+echo "== Forwarded headers do not change /setup locality on loopback"
+status="$(curl -sS -o "$BODY" -w '%{http_code}' \
+  -H 'X-Forwarded-For: 8.8.8.8' -H 'Forwarded: for=127.0.0.1' "$ISSUER/setup")"
+[[ "$status" == 200 ]] || fail "loopback /setup refused because of forwarded headers ($status)"
+echo "ok: loopback /setup still served"
+
 echo "== Wrong code is refused"
 curl -sS -c "$JAR" -b "$JAR" -o "$BODY" "$ISSUER/setup"
 CSRF="$(field csrf_token)"
@@ -72,6 +82,7 @@ echo "ok: 401"
 echo "== Create the first admin"
 CSRF="$(field csrf_token)"
 status="$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' -X POST "$ISSUER/setup" \
+  -H 'X-Forwarded-For: 127.0.0.1' \
   --data-urlencode "csrf_token=$CSRF" --data-urlencode "setup_code=$CODE" \
   --data-urlencode "username=$ADMIN" --data-urlencode "password=$ADMIN_PASSWORD" \
   --data-urlencode "confirm=$ADMIN_PASSWORD")"
