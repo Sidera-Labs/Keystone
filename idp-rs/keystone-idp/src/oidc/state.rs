@@ -146,7 +146,9 @@ pub struct OidcRuntime {
     signing_jwk: Jwk,
     public_jwks: serde_json::Value,
     store: Mutex<StateDb>,
-    pub throttle: Mutex<Throttle>,
+    /// In-flight reservations; tallies live in `store`. Lock order: this,
+    /// then `store`.
+    throttle: Mutex<Throttle>,
 }
 
 impl std::fmt::Debug for OidcRuntime {
@@ -502,9 +504,70 @@ impl OidcRuntime {
         self.db().refuse_writes();
     }
 
+    /// Tests: fill the login throttle with `n` live locks.
+    #[cfg(test)]
+    pub fn fill_throttle_with_locks(&self, n: usize) {
+        let db = self.db();
+        let until = Some(now_ms() + 15 * 60_000);
+        db.atomic(|db| {
+            (0..n).try_for_each(|i| {
+                db.throttle_put(
+                    &format!("user:flood-{i}"),
+                    crate::oidc::store::ThrottleRow {
+                        failures: 0,
+                        updated_at: now_ms(),
+                        locked_until: until,
+                    },
+                )
+            })
+        })
+        .unwrap();
+    }
+
+    /// Tests: fail writes to one table only (see `StateDb::refuse_table_writes`).
+    #[cfg(test)]
+    pub fn refuse_table_writes(&self, table: &str) {
+        self.db().refuse_table_writes(table);
+    }
+
     /// Drop expired state. Safe to call on a timer.
     pub fn prune_expired(&self) -> usize {
-        self.db().prune()
+        let throttle = self.throttle.lock().expect("throttle lock");
+        let db = self.db();
+        db.prune() + throttle.prune(&db, now_ms()).unwrap_or(0)
+    }
+
+    /// Reserve a login attempt before the password check (see
+    /// [`Throttle::begin`]). `Err(retry_after_secs)` when throttled, or when
+    /// the throttle store is unavailable (fails closed).
+    pub fn throttle_begin(&self, keys: &[String]) -> Result<(), u64> {
+        let mut throttle = self.throttle.lock().expect("throttle lock");
+        throttle.begin(&self.db(), keys, now_ms())
+    }
+
+    /// Release a reservation and record its outcome.
+    pub fn throttle_finish(&self, keys: &[String], succeeded: bool) {
+        let mut throttle = self.throttle.lock().expect("throttle lock");
+        throttle.finish(&self.db(), keys, now_ms(), succeeded);
+    }
+
+    /// Whether any key is locked; `Err(retry_after_secs)` if so.
+    pub fn throttle_check(&self, keys: &[String]) -> Result<(), u64> {
+        let throttle = self.throttle.lock().expect("throttle lock");
+        throttle.check(&self.db(), keys, now_ms())
+    }
+
+    /// Count a failure. A store error is logged and closes the throttle for a
+    /// while (fail closed).
+    pub fn throttle_record_failure(&self, keys: &[String]) {
+        let mut throttle = self.throttle.lock().expect("throttle lock");
+        let _ = throttle.record_failure(&self.db(), keys, now_ms());
+    }
+
+    /// Clear unlocked tallies after a success.
+    pub fn throttle_reset(&self, keys: &[String]) {
+        let throttle = self.throttle.lock().expect("throttle lock");
+        let _ = throttle.reset(&self.db(), keys, now_ms());
     }
 
     /// Audience of an ID token we signed. Expiry is not checked: a logout hint

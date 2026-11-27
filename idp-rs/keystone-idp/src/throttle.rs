@@ -1,67 +1,96 @@
 //! Failed-login throttle (parity with JS `throttle.js`).
 //!
-//! Keeps a small in-memory tally per key. A caller throttles on several keys at
-//! once (client IP and submitted username), so neither a single address nor a
-//! single account can be hammered. Counters live only in this process; a
-//! multi-instance deployment needs a shared store instead.
+//! A caller throttles on several keys at once (client IP and submitted
+//! username), so neither a single address nor a single account can be
+//! hammered. The tallies (failures, last failure, lock expiry) live in the
+//! `login_throttle` table of [`StateDb`], so a restart does not forgive a
+//! lockout. Times are wall-clock Unix milliseconds for the same reason.
+//!
+//! Attempts in flight (admitted, password check still running) stay in this
+//! process: a restart ends them anyway.
+//!
+//! The table has a hard ceiling of `max_keys` rows. Unlocked tallies are
+//! evicted (oldest first) to make room; a live lock never is, so a flood of
+//! fresh keys cannot lift a victim's lockout early. If the table is full of
+//! live locks, attempts that would need a new row are refused with `429`
+//! until the earliest lock expires, rather than growing the table.
+//!
+//! Store trouble fails closed: if the tally cannot be read, or a failure could
+//! not be written, attempts are refused as throttled (for
+//! [`STORE_RETRY_SECS`]) rather than let through uncounted.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
-const MINUTE: Duration = Duration::from_secs(60);
+use crate::oidc::store::{StateDb, StoreResult, ThrottleRow};
 
-#[derive(Clone, Copy)]
-struct Entry {
-    failures: u32,
-    updated_at: Instant,
-    locked_until: Option<Instant>,
-    /// Insertion order, so overflow evicts the oldest key first (JS Map order).
-    seq: u64,
-}
+const MINUTE_MS: u64 = 60_000;
+
+/// `Retry-After` when the throttle store is unavailable (fail closed).
+pub const STORE_RETRY_SECS: u64 = 60;
 
 pub struct Throttle {
     max_failures: u32,
-    window: Duration,
-    lockout: Duration,
+    window_ms: u64,
+    lockout_ms: u64,
     max_keys: usize,
-    entries: HashMap<String, Entry>,
-    next_seq: u64,
     /// Attempts admitted by [`Throttle::begin`] and not yet finished. Counted
     /// against the limit so a concurrent burst cannot outrun the lockout while
     /// its password checks are still running.
     in_flight: HashMap<String, u32>,
+    /// Set when a failure could not be saved: every attempt is refused until
+    /// then, so a full or read-only disk cannot hand out unlimited guesses.
+    store_failed_until: Option<u64>,
 }
 
 impl Default for Throttle {
     fn default() -> Self {
-        Self::new(5, 15 * MINUTE, 15 * MINUTE, 10_000)
+        Self::new(5, 15 * MINUTE_MS, 15 * MINUTE_MS, 10_000)
     }
 }
 
 impl Throttle {
-    pub fn new(max_failures: u32, window: Duration, lockout: Duration, max_keys: usize) -> Self {
+    pub fn new(max_failures: u32, window_ms: u64, lockout_ms: u64, max_keys: usize) -> Self {
         Self {
             max_failures,
-            window,
-            lockout,
+            window_ms,
+            lockout_ms,
             max_keys,
-            entries: HashMap::new(),
-            next_seq: 0,
             in_flight: HashMap::new(),
+            store_failed_until: None,
         }
     }
 
     /// Admit one attempt and reserve its slot, atomically. Refused while any
     /// key is locked, or while recent failures plus attempts already in flight
     /// reach the limit (`Err(1)`: retry shortly). Pair with [`Throttle::finish`].
-    pub fn begin(&mut self, keys: &[String], at: Instant) -> Result<(), u64> {
-        self.check(keys, at)?;
-        let saturated = keys.iter().any(|k| {
-            let failures = self
-                .entries
-                .get(k)
-                .filter(|e| at.saturating_duration_since(e.updated_at) <= self.window)
-                .map_or(0, |e| e.failures);
+    ///
+    /// Also prunes expired tallies, which doubles as a write probe: a store
+    /// that cannot write refuses the attempt (`Err(STORE_RETRY_SECS)`).
+    pub fn begin(&mut self, db: &StateDb, keys: &[String], now: u64) -> Result<(), u64> {
+        self.store_ok(now)?;
+        let (rows, live_locks) = match db.atomic(|db| {
+            self.prune(db, now)?;
+            Ok((db.throttle_rows(keys)?, db.throttle_live_locks(now)?))
+        }) {
+            Ok(found) => found,
+            Err(_) => return Err(self.store_failed(now)),
+        };
+        locked(&rows, now)?;
+        // Hard ceiling: new rows only fit beside the live locks.
+        let new_rows = rows.iter().filter(|r| r.is_none()).count();
+        let (locked_rows, earliest_unlock) = live_locks;
+        if new_rows > self.max_keys.saturating_sub(locked_rows) {
+            tracing::warn!(
+                locked_rows,
+                "login throttle full of live locks; refusing new keys"
+            );
+            let until = earliest_unlock.unwrap_or(now + 1000);
+            return Err(until.saturating_sub(now).div_ceil(1000).max(1));
+        }
+        let saturated = keys.iter().zip(&rows).any(|(k, row)| {
+            let failures = row
+                .filter(|r| now.saturating_sub(r.updated_at) <= self.window_ms)
+                .map_or(0, |r| r.failures);
             failures + self.in_flight.get(k).copied().unwrap_or(0) >= self.max_failures
         });
         if saturated {
@@ -74,7 +103,9 @@ impl Throttle {
     }
 
     /// Release a slot taken by [`Throttle::begin`] and record the outcome.
-    pub fn finish(&mut self, keys: &[String], at: Instant, succeeded: bool) {
+    /// A store error is already logged; on a failure it leaves the next
+    /// `begin` to fail closed.
+    pub fn finish(&mut self, db: &StateDb, keys: &[String], now: u64, succeeded: bool) {
         for key in keys {
             if let Some(n) = self.in_flight.get_mut(key) {
                 *n -= 1;
@@ -83,97 +114,106 @@ impl Throttle {
                 }
             }
         }
-        if succeeded {
-            self.reset(keys, at);
+        let _ = if succeeded {
+            self.reset(db, keys, now)
         } else {
-            self.record_failure(keys, at);
-        }
+            self.record_failure(db, keys, now)
+        };
     }
 
-    /// `Ok(())` when allowed, else `Err(retry_after_secs)`.
-    pub fn check(&self, keys: &[String], at: Instant) -> Result<(), u64> {
-        let locked_until = keys
-            .iter()
-            .filter_map(|k| self.entries.get(k)?.locked_until)
-            .filter(|until| *until > at)
-            .max();
-        match locked_until {
-            None => Ok(()),
-            Some(until) => {
-                let remaining = until - at;
-                // Round up, like Math.ceil(ms / 1000).
-                let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-                Err(secs)
-            }
-        }
+    /// `Ok(())` when allowed, else `Err(retry_after_secs)`. An unreadable
+    /// store counts as throttled.
+    pub fn check(&self, db: &StateDb, keys: &[String], now: u64) -> Result<(), u64> {
+        self.store_ok(now)?;
+        let rows = db.throttle_rows(keys).map_err(|_| STORE_RETRY_SECS)?;
+        locked(&rows, now)
     }
 
-    pub fn record_failure(&mut self, keys: &[String], at: Instant) {
-        self.prune(at);
-        for key in keys {
-            let mut entry = self.entries.remove(key).unwrap_or(Entry {
-                failures: 0,
-                updated_at: at,
-                locked_until: None,
-                seq: 0,
-            });
-            // A quiet spell longer than the window forgives earlier misses.
-            if at.saturating_duration_since(entry.updated_at) > self.window {
-                entry.failures = 0;
-            }
-            entry.failures += 1;
-            entry.updated_at = at;
-            if entry.failures >= self.max_failures {
-                entry.locked_until = Some(at + self.lockout);
-                entry.failures = 0;
-            }
-            entry.seq = self.next_seq;
-            self.next_seq += 1;
-            self.entries.insert(key.clone(), entry);
+    /// Count one failure against every key, in one transaction. If it cannot
+    /// be saved, refuse every attempt for [`STORE_RETRY_SECS`] (fail closed).
+    pub fn record_failure(&mut self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+        let saved = self.save_failure(db, keys, now);
+        if saved.is_err() {
+            self.store_failed(now);
         }
+        saved
+    }
+
+    fn save_failure(&self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+        db.atomic(|db| {
+            let rows = db.throttle_rows(keys)?;
+            for (key, row) in keys.iter().zip(rows) {
+                let mut entry = row.unwrap_or(ThrottleRow {
+                    failures: 0,
+                    updated_at: now,
+                    locked_until: None,
+                });
+                // A quiet spell longer than the window forgives earlier misses.
+                if now.saturating_sub(entry.updated_at) > self.window_ms {
+                    entry.failures = 0;
+                }
+                entry.failures += 1;
+                entry.updated_at = now;
+                if entry.failures >= self.max_failures {
+                    entry.locked_until = Some(now + self.lockout_ms);
+                    entry.failures = 0;
+                }
+                if row.is_none() {
+                    // Make room by evicting unlocked rows only. If only live
+                    // locks remain, the ceiling holds and this key goes
+                    // uncounted; `begin` already refuses new keys while the
+                    // table is full, so that is limited to attempts that were
+                    // in flight when it filled.
+                    db.throttle_evict_to(now, self.max_keys.saturating_sub(1))?;
+                    if db.throttle_count()? >= self.max_keys {
+                        tracing::warn!("login throttle full of live locks; failure not recorded");
+                        continue;
+                    }
+                }
+                db.throttle_put(key, entry)?;
+            }
+            self.prune(db, now).map(drop)
+        })
     }
 
     /// Clears the tally after a successful login. Locks are not cleared.
-    pub fn reset(&mut self, keys: &[String], at: Instant) {
-        for key in keys {
-            let locked = self
-                .entries
-                .get(key)
-                .and_then(|e| e.locked_until)
-                .is_some_and(|until| until > at);
-            if !locked {
-                self.entries.remove(key);
-            }
+    pub fn reset(&self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+        db.atomic(|db| {
+            keys.iter()
+                .try_for_each(|key| db.throttle_clear_unlocked(key, now))
+        })
+    }
+
+    /// `Err(retry_after_secs)` while a recent store failure keeps us closed.
+    fn store_ok(&self, now: u64) -> Result<(), u64> {
+        match self.store_failed_until {
+            Some(until) if until > now => Err((until - now).div_ceil(1000)),
+            _ => Ok(()),
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    fn store_failed(&mut self, now: u64) -> u64 {
+        self.store_failed_until = Some(now + STORE_RETRY_SECS * 1000);
+        STORE_RETRY_SECS
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    /// Drop idle, unlocked tallies and bound the table (periodic and on use).
+    pub fn prune(&self, db: &StateDb, now: u64) -> StoreResult<usize> {
+        db.throttle_prune(now.saturating_sub(self.window_ms), now, self.max_keys)
     }
+}
 
-    fn prune(&mut self, at: Instant) {
-        let window = self.window;
-        self.entries.retain(|_, e| {
-            let idle = at.saturating_duration_since(e.updated_at) > window;
-            let locked = e.locked_until.is_some_and(|until| until > at);
-            !idle || locked
-        });
-        // Bound memory even under a flood of distinct usernames.
-        while self.entries.len() > self.max_keys {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
+/// `Err(retry_after_secs)` for the latest live lock among `rows`.
+fn locked(rows: &[Option<ThrottleRow>], now: u64) -> Result<(), u64> {
+    match rows
+        .iter()
+        .filter_map(|r| r.and_then(|r| r.locked_until))
+        .filter(|until| *until > now)
+        .max()
+    {
+        None => Ok(()),
+        // Round up, like Math.ceil(ms / 1000).
+        Some(until) => Err((until - now).div_ceil(1000)),
     }
 }
 
@@ -192,76 +232,82 @@ pub fn login_keys(ip: &str, username: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    const T0: u64 = 1_800_000_000_000;
+    const MINUTE: u64 = MINUTE_MS;
+
     fn keys() -> Vec<String> {
         login_keys("10.0.0.1", "Alice")
     }
 
+    fn db() -> StateDb {
+        StateDb::in_memory().unwrap()
+    }
+
     #[test]
     fn locks_after_max_failures_and_reports_retry_after() {
-        let mut t = Throttle::default();
-        let t0 = Instant::now();
+        let (mut t, db) = (Throttle::default(), db());
         for _ in 0..4 {
-            t.record_failure(&keys(), t0);
-            assert!(t.check(&keys(), t0).is_ok());
+            t.record_failure(&db, &keys(), T0).unwrap();
+            assert!(t.check(&db, &keys(), T0).is_ok());
         }
-        t.record_failure(&keys(), t0);
-        assert_eq!(t.check(&keys(), t0), Err(15 * 60));
-        assert_eq!(
-            t.check(&keys(), t0 + Duration::from_millis(1500)),
-            Err(15 * 60 - 1)
-        );
-        assert!(t.check(&keys(), t0 + 15 * MINUTE).is_ok());
+        t.record_failure(&db, &keys(), T0).unwrap();
+        assert_eq!(t.check(&db, &keys(), T0), Err(15 * 60));
+        assert_eq!(t.check(&db, &keys(), T0 + 1500), Err(15 * 60 - 1));
+        assert!(t.check(&db, &keys(), T0 + 15 * MINUTE).is_ok());
     }
 
     #[test]
     fn username_lock_applies_from_any_ip() {
-        let mut t = Throttle::default();
-        let t0 = Instant::now();
+        let (mut t, db) = (Throttle::default(), db());
         for i in 0..5 {
-            t.record_failure(&login_keys(&format!("10.0.0.{i}"), "alice"), t0);
+            t.record_failure(&db, &login_keys(&format!("10.0.0.{i}"), "alice"), T0)
+                .unwrap();
         }
-        assert!(t.check(&login_keys("192.168.1.1", "ALICE"), t0).is_err());
-        assert!(t.check(&login_keys("192.168.1.1", "ann"), t0).is_ok());
+        assert!(t
+            .check(&db, &login_keys("192.168.1.1", "ALICE"), T0)
+            .is_err());
+        assert!(t.check(&db, &login_keys("192.168.1.1", "ann"), T0).is_ok());
     }
 
     #[test]
     fn quiet_window_forgives_and_reset_keeps_locks() {
-        let mut t = Throttle::default();
-        let t0 = Instant::now();
+        let (mut t, db) = (Throttle::default(), db());
         for _ in 0..4 {
-            t.record_failure(&keys(), t0);
+            t.record_failure(&db, &keys(), T0).unwrap();
         }
-        let later = t0 + 16 * MINUTE;
-        t.record_failure(&keys(), later);
-        assert!(t.check(&keys(), later).is_ok(), "old misses were forgiven");
+        let later = T0 + 16 * MINUTE;
+        t.record_failure(&db, &keys(), later).unwrap();
+        assert!(
+            t.check(&db, &keys(), later).is_ok(),
+            "old misses were forgiven"
+        );
 
         for _ in 0..4 {
-            t.record_failure(&keys(), later);
+            t.record_failure(&db, &keys(), later).unwrap();
         }
-        assert!(t.check(&keys(), later).is_err());
-        t.reset(&keys(), later);
+        assert!(t.check(&db, &keys(), later).is_err());
+        t.reset(&db, &keys(), later).unwrap();
         assert!(
-            t.check(&keys(), later).is_err(),
+            t.check(&db, &keys(), later).is_err(),
             "a success does not lift a lock"
         );
     }
 
     #[test]
     fn concurrent_attempts_cannot_outrun_the_limit() {
-        let mut t = Throttle::default();
-        let t0 = Instant::now();
+        let (mut t, db) = (Throttle::default(), db());
         // Five admitted at once (none finished yet); the sixth is refused.
         for _ in 0..5 {
-            assert!(t.begin(&keys(), t0).is_ok());
+            assert!(t.begin(&db, &keys(), T0).is_ok());
         }
-        assert_eq!(t.begin(&keys(), t0), Err(1));
+        assert_eq!(t.begin(&db, &keys(), T0), Err(1));
         // Same username from another address is refused too.
-        assert!(t.begin(&login_keys("10.9.9.9", "alice"), t0).is_err());
+        assert!(t.begin(&db, &login_keys("10.9.9.9", "alice"), T0).is_err());
         for _ in 0..5 {
-            t.finish(&keys(), t0, false);
+            t.finish(&db, &keys(), T0, false);
         }
         assert_eq!(
-            t.check(&keys(), t0),
+            t.check(&db, &keys(), T0),
             Err(15 * 60),
             "all five failed: locked"
         );
@@ -270,27 +316,215 @@ mod tests {
 
     #[test]
     fn reservations_count_with_past_failures_and_clear_on_success() {
-        let mut t = Throttle::default();
-        let t0 = Instant::now();
+        let (mut t, db) = (Throttle::default(), db());
         for _ in 0..3 {
-            t.record_failure(&keys(), t0);
+            t.record_failure(&db, &keys(), T0).unwrap();
         }
-        assert!(t.begin(&keys(), t0).is_ok());
-        assert!(t.begin(&keys(), t0).is_ok());
-        assert_eq!(t.begin(&keys(), t0), Err(1), "3 failures + 2 in flight");
-        t.finish(&keys(), t0, true);
-        assert!(t.begin(&keys(), t0).is_ok(), "a success clears the tally");
+        assert!(t.begin(&db, &keys(), T0).is_ok());
+        assert!(t.begin(&db, &keys(), T0).is_ok());
+        assert_eq!(
+            t.begin(&db, &keys(), T0),
+            Err(1),
+            "3 failures + 2 in flight"
+        );
+        t.finish(&db, &keys(), T0, true);
+        assert!(
+            t.begin(&db, &keys(), T0).is_ok(),
+            "a success clears the tally"
+        );
     }
 
     #[test]
-    fn memory_is_bounded() {
-        let mut t = Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 10);
-        let t0 = Instant::now();
+    fn storage_is_bounded_and_idle_rows_are_pruned() {
+        let (mut t, db) = (Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 10), db());
         for i in 0..50 {
-            t.record_failure(&[format!("user:{i}")], t0);
+            t.record_failure(&db, &[format!("user:{i}")], T0).unwrap();
         }
-        assert!(t.len() <= 11);
-        assert!(!t.is_empty());
+        assert_eq!(db.throttle_len(), 10);
+        // The newest survive overflow eviction.
+        assert_eq!(
+            db.throttle_rows(&["user:49".into()]).unwrap()[0]
+                .unwrap()
+                .failures,
+            1
+        );
+        assert_eq!(db.throttle_rows(&["user:0".into()]).unwrap()[0], None);
+        // Idle past the window and not locked: gone on the next prune.
+        assert_eq!(t.prune(&db, T0 + 16 * MINUTE).unwrap(), 10);
+        assert_eq!(db.throttle_len(), 0);
+    }
+
+    #[test]
+    fn prune_keeps_live_locks() {
+        let (mut t, db) = (Throttle::default(), db());
+        for _ in 0..5 {
+            t.record_failure(&db, &keys(), T0).unwrap();
+        }
+        // Past the failure window but still inside the 15-minute lock.
+        t.prune(&db, T0 + 15 * MINUTE - 1).unwrap();
+        assert!(t.check(&db, &keys(), T0 + 15 * MINUTE - 1).is_err());
+        // Lock over and idle longer than the window: pruned.
+        t.prune(&db, T0 + 15 * MINUTE + 1).unwrap();
+        assert_eq!(db.throttle_len(), 0);
+    }
+
+    #[test]
+    fn overflow_never_evicts_a_live_lock() {
+        let (mut t, db) = (Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 10), db());
+        let victim = vec!["user:victim".to_string()];
+        for _ in 0..5 {
+            t.record_failure(&db, &victim, T0).unwrap();
+        }
+        let at = T0 + 1000;
+        let before = t.check(&db, &victim, at);
+        assert_eq!(before, Err(15 * 60 - 1));
+        // Flood far past the cap with fresh keys from "rotating IPs".
+        for i in 0..100 {
+            t.record_failure(&db, &[format!("ip:203.0.113.{i}")], at)
+                .unwrap();
+        }
+        assert_eq!(db.throttle_len(), 10, "the cap still holds");
+        assert_eq!(
+            t.check(&db, &victim, at),
+            before,
+            "lock and Retry-After unchanged"
+        );
+        let mut t2 = Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 10);
+        assert_eq!(t2.begin(&db, &victim, at), before);
+    }
+
+    #[test]
+    fn table_full_of_locks_holds_the_ceiling_and_fails_closed() {
+        // Every failure locks: fill all 10 slots with live locks.
+        let (mut t, db) = (Throttle::new(1, 15 * MINUTE, 15 * MINUTE, 10), db());
+        for i in 0..10 {
+            t.record_failure(&db, &[format!("user:{i}")], T0 + i * 1000)
+                .unwrap();
+        }
+        assert_eq!(db.throttle_len(), 10);
+        let at = T0 + 10_000;
+        // A new key is refused before the password check, with Retry-After
+        // until the earliest lock (user:0) ends.
+        let stranger = vec!["user:new".to_string()];
+        assert_eq!(t.begin(&db, &stranger, at), Err(15 * 60 - 10));
+        assert!(t.in_flight.is_empty());
+        // Even a failure recorded directly does not push past the ceiling or
+        // evict anything.
+        for i in 0..20 {
+            t.record_failure(&db, &[format!("ip:198.51.100.{i}")], at)
+                .unwrap();
+        }
+        assert_eq!(db.throttle_len(), 10, "never past the hard cap");
+        for i in 0..10u64 {
+            assert_eq!(
+                t.check(&db, &[format!("user:{i}")], at),
+                Err(15 * 60 - 10 + i),
+                "every lock kept with its Retry-After"
+            );
+        }
+        // Once the first lock lapses there is room again.
+        let later = T0 + 15 * MINUTE + 1;
+        assert!(t.begin(&db, &stranger, later).is_ok());
+    }
+
+    // Tess on #78: a lockout must survive a reopen with the never-evict and
+    // ceiling paths in play (eviction on insert, live-lock counting in begin).
+    #[test]
+    fn lockout_survives_reopen_through_the_ceiling_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keystone.db");
+        let victim = login_keys("10.0.0.1", "alice");
+        {
+            let (mut t, db) = (
+                Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 4),
+                StateDb::open(&path).unwrap(),
+            );
+            for _ in 0..5 {
+                t.begin(&db, &victim, T0).unwrap();
+                t.finish(&db, &victim, T0, false);
+            }
+            // Flood past the cap: every insert evicts unlocked rows only.
+            for i in 0..20 {
+                t.record_failure(&db, &[format!("ip:203.0.113.{i}")], T0)
+                    .unwrap();
+            }
+            // Fill the rest with live locks: the table is now all locks.
+            for _ in 0..5 {
+                t.record_failure(&db, &["user:bob".into(), "user:carol".into()], T0)
+                    .unwrap();
+            }
+            assert_eq!(db.throttle_live_locks(T0).unwrap().0, 4);
+        }
+        // A fresh process: new Throttle, reopened file, ceiling code active.
+        let (mut t, db) = (
+            Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 4),
+            StateDb::open(&path).unwrap(),
+        );
+        let at = T0 + 1000;
+        assert_eq!(t.check(&db, &victim, at), Err(15 * 60 - 1));
+        assert_eq!(t.begin(&db, &victim, at), Err(15 * 60 - 1));
+        // Pruning on use and on the timer leaves every live lock in place.
+        t.prune(&db, at).unwrap();
+        assert_eq!(db.throttle_len(), 4);
+        assert_eq!(t.check(&db, &victim, at), Err(15 * 60 - 1));
+        // A key that needs a new row hits the ceiling: 429 until the first unlock.
+        assert_eq!(
+            t.begin(&db, &login_keys("10.0.0.9", "dave"), at),
+            Err(15 * 60 - 1)
+        );
+        assert_eq!(db.throttle_len(), 4, "nothing inserted past the cap");
+    }
+
+    #[test]
+    fn lockout_and_failures_survive_a_reopened_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keystone.db");
+        let ann = login_keys("10.0.0.2", "ann");
+        {
+            let (mut t, db) = (Throttle::default(), StateDb::open(&path).unwrap());
+            for _ in 0..5 {
+                t.begin(&db, &keys(), T0).unwrap();
+                t.finish(&db, &keys(), T0, false);
+            }
+            for _ in 0..3 {
+                t.record_failure(&db, &ann, T0).unwrap();
+            }
+            assert_eq!(t.check(&db, &keys(), T0), Err(15 * 60));
+        }
+        // A fresh process: new Throttle, reopened file.
+        let (mut t, db) = (Throttle::default(), StateDb::open(&path).unwrap());
+        assert_eq!(t.check(&db, &keys(), T0 + 1000), Err(15 * 60 - 1));
+        assert_eq!(t.begin(&db, &keys(), T0 + 1000), Err(15 * 60 - 1));
+        // Ann's three misses still count: two more admitted, then saturated.
+        assert!(t.begin(&db, &ann, T0).is_ok());
+        assert!(t.begin(&db, &ann, T0).is_ok());
+        assert_eq!(t.begin(&db, &ann, T0), Err(1));
+    }
+
+    #[test]
+    fn store_write_failure_fails_closed() {
+        let (mut t, db) = (Throttle::default(), db());
+        db.refuse_writes();
+        assert_eq!(t.begin(&db, &keys(), T0), Err(STORE_RETRY_SECS));
+        assert!(t.in_flight.is_empty(), "a refused attempt holds no slot");
+        assert!(t.record_failure(&db, &keys(), T0).is_err());
+        assert!(t.reset(&db, &keys(), T0).is_err());
+    }
+
+    #[test]
+    fn unsaved_failure_closes_the_throttle_for_a_while() {
+        let (mut t, db) = (Throttle::default(), db());
+        let other = login_keys("10.7.7.7", "ann");
+        assert!(t.begin(&db, &keys(), T0).is_ok());
+        // Only throttle writes fail (e.g. a full disk); reads still work.
+        db.refuse_table_writes("login_throttle");
+        t.finish(&db, &keys(), T0, false);
+        // Every key is refused, not just the one whose failure was lost.
+        assert_eq!(t.begin(&db, &other, T0 + 1000), Err(STORE_RETRY_SECS - 1));
+        assert_eq!(t.check(&db, &other, T0 + 1000), Err(STORE_RETRY_SECS - 1));
+        // After the pause, attempts are admitted again and retry the write.
+        let later = T0 + STORE_RETRY_SECS * 1000;
+        assert!(t.begin(&db, &other, later).is_ok());
     }
 
     #[test]

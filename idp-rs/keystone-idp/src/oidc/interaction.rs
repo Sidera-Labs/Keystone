@@ -2,7 +2,6 @@
 //! sign-in, failed-login throttle, and a browser-bound interaction.
 
 use std::net::SocketAddr;
-use std::time::Instant;
 
 use axum::{
     extract::{ConnectInfo, Path, State},
@@ -181,11 +180,7 @@ pub async fn post_login(
     let keys = login_keys(&client_ip(&state, &headers, peer), &form.username);
     // Reserve the attempt before the (slow) password check, so a concurrent
     // burst counts against the limit immediately.
-    let admitted = state
-        .throttle
-        .lock()
-        .expect("throttle lock")
-        .begin(&keys, Instant::now());
+    let admitted = state.throttle_begin(&keys);
     if let Err(retry_after) = admitted {
         let minutes = retry_after.div_ceil(60);
         let mut res = retry(
@@ -206,11 +201,7 @@ pub async fn post_login(
             .ok()
             .flatten();
 
-    state.throttle.lock().expect("throttle lock").finish(
-        &keys,
-        Instant::now(),
-        account_id.is_some(),
-    );
+    state.throttle_finish(&keys, account_id.is_some());
     let Some(account_id) = account_id else {
         // One message for a bad username and a bad password alike.
         return retry(StatusCode::UNAUTHORIZED, "Invalid username or password");

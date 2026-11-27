@@ -10,7 +10,6 @@
 //! submissions cannot both create one; once a user exists, `/setup` is gone.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
 
 use axum::{
     extract::{ConnectInfo, Query, State},
@@ -133,11 +132,7 @@ pub async fn post_setup(
     }
 
     let keys = vec![format!("setup:{ip}")];
-    let checked = state
-        .throttle
-        .lock()
-        .expect("throttle lock")
-        .check(&keys, Instant::now());
+    let checked = state.throttle_check(&keys);
     if let Err(retry_after) = checked {
         let mut res = retry(
             StatusCode::TOO_MANY_REQUESTS,
@@ -151,11 +146,7 @@ pub async fn post_setup(
         return res;
     }
     if !state.setup_code_matches(&form.setup_code) {
-        state
-            .throttle
-            .lock()
-            .expect("throttle lock")
-            .record_failure(&keys, Instant::now());
+        state.throttle_record_failure(&keys);
         return retry(
             StatusCode::UNAUTHORIZED,
             "That setup code is not right. Copy it from the IdP's log.",
@@ -202,11 +193,7 @@ pub async fn post_setup(
     match loaded {
         Ok(Ok(store)) => {
             state.finish_setup(store);
-            state
-                .throttle
-                .lock()
-                .expect("throttle lock")
-                .reset(&keys, Instant::now());
+            state.throttle_reset(&keys);
             tracing::info!(username = %form.username, "first admin created; setup closed");
         }
         other => {

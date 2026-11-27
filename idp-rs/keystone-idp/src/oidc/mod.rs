@@ -8,7 +8,7 @@ mod routes;
 mod session;
 mod setup;
 mod state;
-mod store;
+pub(crate) mod store;
 mod token;
 
 pub use routes::oidc_router;
@@ -51,8 +51,13 @@ mod parity_tests {
             r#"[{"id":"usr_alice","username":"alice","email":"alice@example.test","name":"Alice Example","email_verified":true}]"#,
         )
         .unwrap();
-        std::env::remove_var("COOKIE_KEYS");
-        let keys = load_key_material(dir).unwrap();
+        let keys = {
+            let _env = crate::keys::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("COOKIE_KEYS");
+            load_key_material(dir).unwrap()
+        };
         let users = load_users(&users_path, PASSWORD).unwrap();
         let config = crate::config::Config {
             port: 3000,
@@ -1015,6 +1020,72 @@ mod parity_tests {
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
     }
 
+    // #59: a login lockout survives a restart.
+    #[tokio::test]
+    async fn throttle_lockout_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("keystone.db");
+
+        let before = state_in(dir.path(), StateDb::open(&db_path).unwrap());
+        let mut browser = Browser::new(&before);
+        let uid = browser.start(AUTH).await;
+        let mut csrf = browser.login_page(&uid).await;
+        for _ in 0..5 {
+            let res = browser.submit(&uid, &csrf, "alice", "wrong-password").await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            csrf = csrf_from(&body_text(res).await);
+        }
+        drop(before);
+
+        // "Restart": the right password is still refused until the lock ends.
+        let after = state_in(dir.path(), StateDb::open(&db_path).unwrap());
+        browser.state = after.clone();
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(res.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn throttle_store_failure_refuses_sign_in() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let uid = browser.start(AUTH).await;
+        let csrf = browser.login_page(&uid).await;
+        // The throttle cannot save failures (full disk): a miss still gets
+        // its 401, then the throttle fails closed instead of open.
+        state.refuse_table_writes("login_throttle");
+        let res = browser.submit(&uid, &csrf, "alice", "wrong-password").await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let csrf = csrf_from(&body_text(res).await);
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(res.headers().contains_key(header::RETRY_AFTER));
+        assert!(set_cookies(&res)
+            .iter()
+            .all(|c| !c.starts_with("ks_session=")));
+    }
+
+    // Tess on #78: a table full of live locks fails closed for new keys.
+    #[tokio::test]
+    async fn full_throttle_table_refuses_new_keys_with_429() {
+        let state = test_state();
+        state.fill_throttle_with_locks(10_000);
+        let mut browser = Browser::new(&state);
+        let uid = browser.start(AUTH).await;
+        let csrf = browser.login_page(&uid).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = res.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((899..=900).contains(&retry_after));
+        assert!(set_cookies(&res)
+            .iter()
+            .all(|c| !c.starts_with("ks_session=")));
+    }
+
     // Codex review on #43: a write that fails must never look like success.
 
     #[tokio::test]
@@ -1024,7 +1095,8 @@ mod parity_tests {
         let uid = browser.start(AUTH).await;
         let csrf = browser.login_page(&uid).await;
 
-        state.refuse_writes();
+        // Provider state only: a throttle write failure is covered below.
+        state.refuse_table_writes("oidc_state");
         // Sign-in: no redirect carrying a code that was never stored, no cookie.
         let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1093,8 +1165,13 @@ mod parity_tests {
 
     fn unconfigured_state_with(trust_proxy: bool, setup_trust_gateway: bool) -> AppState {
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        std::env::remove_var("COOKIE_KEYS");
-        let keys = load_key_material(dir.path()).unwrap();
+        let keys = {
+            let _env = crate::keys::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("COOKIE_KEYS");
+            load_key_material(dir.path()).unwrap()
+        };
         let users = load_users(&dir.path().join("users.json"), "").unwrap();
         let config = crate::config::Config {
             port: 3000,

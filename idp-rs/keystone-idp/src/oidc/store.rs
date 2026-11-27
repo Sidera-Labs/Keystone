@@ -6,6 +6,10 @@
 //! revoke by them. Single-use reads are one `DELETE … RETURNING`, so a code or
 //! interaction cannot be consumed twice. Callers serialize access through the
 //! runtime's mutex.
+//!
+//! Failed-login counters (`crate::throttle`) live in their own table here too,
+//! so a restart does not forgive a lockout. `CREATE … IF NOT EXISTS` is the
+//! migration: an existing `keystone.db` gains the table on next boot.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +29,15 @@ CREATE TABLE IF NOT EXISTS oidc_state (
 );
 CREATE INDEX IF NOT EXISTS oidc_state_session ON oidc_state (session_id);
 CREATE INDEX IF NOT EXISTS oidc_state_expires ON oidc_state (expires_at);
+CREATE TABLE IF NOT EXISTS login_throttle (
+  key          TEXT    PRIMARY KEY,
+  failures     INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL,
+  locked_until INTEGER,
+  seq          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_throttle_updated ON login_throttle (updated_at);
+CREATE INDEX IF NOT EXISTS login_throttle_seq ON login_throttle (seq);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +88,19 @@ fn failed(kind: Kind, err: impl std::fmt::Display) -> StoreError {
 
 pub struct StateDb {
     conn: Connection,
+}
+
+/// One failed-login tally (see `crate::throttle`). Times are Unix ms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThrottleRow {
+    pub failures: u32,
+    pub updated_at: u64,
+    pub locked_until: Option<u64>,
+}
+
+fn throttle_failed(err: impl std::fmt::Display) -> StoreError {
+    tracing::error!(%err, "login throttle state failed");
+    StoreError(err.to_string())
 }
 
 impl std::fmt::Debug for StateDb {
@@ -245,10 +271,147 @@ impl StateDb {
         }
     }
 
+    /// Throttle rows for `keys`, in order. A read error is an error, not a
+    /// miss: the throttle fails closed on it.
+    pub fn throttle_rows(&self, keys: &[String]) -> StoreResult<Vec<Option<ThrottleRow>>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT failures, updated_at, locked_until FROM login_throttle WHERE key = ?1",
+            )
+            .map_err(throttle_failed)?;
+        keys.iter()
+            .map(|key| {
+                stmt.query_row(params![key], |r| {
+                    Ok(ThrottleRow {
+                        failures: r.get::<_, i64>(0)?.clamp(0, i64::from(u32::MAX)) as u32,
+                        updated_at: r.get::<_, i64>(1)?.max(0) as u64,
+                        locked_until: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                    })
+                })
+                .optional()
+                .map_err(throttle_failed)
+            })
+            .collect()
+    }
+
+    /// Insert or replace a tally. `seq` grows on every write, so overflow
+    /// pruning evicts the least recently failed key first.
+    pub fn throttle_put(&self, key: &str, row: ThrottleRow) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO login_throttle (key, failures, updated_at, locked_until, seq)
+                 VALUES (?1, ?2, ?3, ?4,
+                         (SELECT COALESCE(MAX(seq), 0) + 1 FROM login_throttle))",
+                params![
+                    key,
+                    i64::from(row.failures),
+                    row.updated_at as i64,
+                    row.locked_until.map(|v| v as i64)
+                ],
+            )
+            .map(drop)
+            .map_err(throttle_failed)
+    }
+
+    /// Clear a tally unless it is locked at `now` (a success never lifts a lock).
+    pub fn throttle_clear_unlocked(&self, key: &str, now: u64) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM login_throttle
+                 WHERE key = ?1 AND (locked_until IS NULL OR locked_until <= ?2)",
+                params![key, now as i64],
+            )
+            .map(drop)
+            .map_err(throttle_failed)
+    }
+
+    /// Drop tallies idle since before `idle_before` that are not locked at
+    /// `now`, then evict the oldest *unlocked* tallies beyond `max_keys`.
+    /// A row locked at `now` is never evicted (see `crate::throttle` for the
+    /// hard ceiling that keeps locked rows bounded too).
+    pub fn throttle_prune(
+        &self,
+        idle_before: u64,
+        now: u64,
+        max_keys: usize,
+    ) -> StoreResult<usize> {
+        let idle = self
+            .conn
+            .execute(
+                "DELETE FROM login_throttle
+                 WHERE updated_at < ?1 AND (locked_until IS NULL OR locked_until <= ?2)",
+                params![idle_before as i64, now as i64],
+            )
+            .map_err(throttle_failed)?;
+        Ok(idle + self.throttle_evict_to(now, max_keys)?)
+    }
+
+    /// Evict the oldest tallies not locked at `now` until at most `target`
+    /// rows remain, or only live locks are left. Never evicts a live lock.
+    pub fn throttle_evict_to(&self, now: u64, target: usize) -> StoreResult<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM login_throttle WHERE key IN (
+                   SELECT key FROM login_throttle
+                   WHERE locked_until IS NULL OR locked_until <= ?2
+                   ORDER BY seq ASC
+                   LIMIT MAX(0, (SELECT COUNT(*) FROM login_throttle) - ?1))",
+                params![target as i64, now as i64],
+            )
+            .map_err(throttle_failed)
+    }
+
+    /// Rows locked at `now`, and the earliest time one of them unlocks.
+    pub fn throttle_live_locks(&self, now: u64) -> StoreResult<(usize, Option<u64>)> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), MIN(locked_until) FROM login_throttle WHERE locked_until > ?1",
+                params![now as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                    ))
+                },
+            )
+            .map_err(throttle_failed)
+    }
+
+    /// Number of throttle tallies. A read error is an error.
+    pub fn throttle_count(&self) -> StoreResult<usize> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM login_throttle", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n.max(0) as usize)
+            .map_err(throttle_failed)
+    }
+
+    /// Number of throttle tallies (tests and diagnostics; 0 on error).
+    pub fn throttle_len(&self) -> usize {
+        self.throttle_count().unwrap_or(0)
+    }
+
     /// Tests: make every later write fail, like a full or read-only disk.
     #[cfg(test)]
     pub fn refuse_writes(&self) {
         self.conn.pragma_update(None, "query_only", true).unwrap();
+    }
+
+    /// Tests: fail writes to one table only (`oidc_state` or `login_throttle`).
+    #[cfg(test)]
+    pub fn refuse_table_writes(&self, table: &str) {
+        let sql = ["INSERT", "UPDATE", "DELETE"]
+            .iter()
+            .map(|op| {
+                format!(
+                    "CREATE TEMP TRIGGER refuse_{table}_{op} BEFORE {op} ON {table}
+                       BEGIN SELECT RAISE(ABORT, 'writes refused'); END;"
+                )
+            })
+            .collect::<String>();
+        self.conn.execute_batch(&sql).unwrap();
     }
 
     /// Drop expired rows. Reads already treat them as misses.

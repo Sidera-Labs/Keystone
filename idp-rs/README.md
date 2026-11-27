@@ -13,7 +13,7 @@ The Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15):
 | `oidc` | Discovery, auth-code flow, token, UserInfo, JWKS, interaction login, IdP session (`ks_session`), `/session/end`, `/token/revocation` |
 | `csrf` / `cookies` | Double-submit CSRF (`ks_csrf`) and cookie helpers |
 | `oidc::store` | Interactions, codes, tokens and sessions in SQLite at `DATA_DIR/keystone.db` (0600, WAL; JS `adapter.js`) |
-| `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`) |
+| `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`); counters in `keystone.db`, so a lockout survives a restart |
 | `oidc::setup` | First-run `/setup`: no users → create the first admin (this machine + setup code from the log) |
 | `user_cli` | `keystone-idp user list\|add\|passwd\|remove` |
 | `http` | axum router; `/healthz` |
@@ -67,7 +67,7 @@ The `e2e` job starts the IdP on `localhost:3000` and the unmodified demo app on 
 | `scripts/demo-e2e.sh` | openid-client with PKCE: sign in, SSO on a second sign-in, logout with confirmation, IdP session gone |
 | `scripts/check-first-run.sh` | no users → setup code in the log → `/setup` creates the admin → they sign in |
 | `scripts/check-persistence.sh` | a signed-in session survives an IdP restart (own IdP on port 3100; `IDP_BIN` is the binary) |
-| `scripts/check-throttle.sh` | brute-force lockout (429). Runs last: it locks the runner's IP |
+| `scripts/check-throttle.sh` | brute-force lockout (429). With `IDP_BIN` it runs its own IdP on port 3101 and checks the lockout survives a restart; without, it hits the running IdP and runs last (it locks the runner's IP) |
 
 The scripts only speak HTTP, so they stayed implementation-agnostic: they were the JS↔Rust parity harness while both shipped, and they are the regression suite now. Rust unit and HTTP tests in `cargo test` cover the detail black-box scripts can't reach (rejection paths, cookie attributes, races).
 

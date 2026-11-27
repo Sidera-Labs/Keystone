@@ -130,6 +130,12 @@ jobs:
           IDP_BIN: ${{ github.workspace }}/idp-rs/target/debug/keystone-idp
         run: bash scripts/check-first-run.sh
 
+      # Own IdP on a spare port: lock out, restart, still locked (#59).
+      - name: Login lockout survives an IdP restart
+        env:
+          IDP_BIN: ${{ github.workspace }}/idp-rs/target/debug/keystone-idp
+        run: bash scripts/check-throttle.sh
+
       # Last: it locks out this runner's IP for 15 minutes.
       - name: Login throttle locks out a brute-force run
         run: bash scripts/check-throttle.sh

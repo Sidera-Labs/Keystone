@@ -31,6 +31,7 @@ OIDC conformance certification**.
 
 v1 is a single-instance, local-user OpenID Connect provider. The README's
 [Security posture](README.md#security-posture) section lists what is and
-is not defended against, including per-process login throttles, the lack
+is not defended against, including a login throttle that persists in the
+local `keystone.db` but is not shared across hosts, the lack
 of MFA in v1, and TLS being the operator's responsibility at a reverse
 proxy.

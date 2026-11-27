@@ -143,15 +143,20 @@ compose), all at mode 0600:
 | --- | --- |
 | `jwks.json` | Signing key |
 | `cookie-keys.txt` | Cookie signing keys |
-| `keystone.db` (+ `-wal`, `-shm`) | Sessions, interactions, authorization codes, tokens |
+| `keystone.db` (+ `-wal`, `-shm`) | Sessions, interactions, authorization codes, tokens, failed-login counters |
 | `state.db` | Left by the old JS IdP on an upgraded volume; unused, safe to delete |
 
 `keystone.db` is SQLite (bundled into the binary, so there is no system
 library to match) in WAL mode. Expired rows are pruned every 10 minutes and
 ignored on read.
 
-Login-throttle counters are still per-process and are not in `keystone.db`,
-so a restart forgives them and a second instance would not share them.
+Failed-login counters and lockouts are in `keystone.db` too, so restarting
+the IdP does not lift a lockout. Idle counters are pruned and the table has a hard
+ceiling of 10,000 keys: the oldest unlocked counters are evicted to make room,
+but a live lockout never is. If the table is full of live lockouts, sign-ins
+that would need a new counter get `429` until the earliest lockout ends. If
+the IdP cannot read or save a counter (disk full or read-only), it refuses
+sign-ins with `429` for a minute rather than allow unlimited guesses.
 
 ## Optional HTTPS
 
@@ -322,7 +327,7 @@ docs/deploy-tls.md       Real-domain TLS, proxy trust, and production ISSUER
 
 - SAML 2.0 IdP (later)
 - Multi-factor authentication (TOTP)
-- Shared throttle store so counters hold across instances
+- Shared throttle store for multi-host deployments (counters and lockouts already persist in `keystone.db` across restarts; separate hosts do not share them)
 - Extra first-party apps besides the demo RP
 
 ## Security posture
@@ -339,7 +344,7 @@ are on the record:
 | Control | Status |
 | --- | --- |
 | Password storage | bcrypt, cost 10 |
-| Failed-login throttle | 5 attempts per username and per client address, then a 15-minute `429` |
+| Failed-login throttle | 5 attempts per username and per client address, then a 15-minute `429`; counters persist in `keystone.db` across restarts and fail closed |
 | Username enumeration | Every attempt pays the same bcrypt cost, so a miss and a hit are indistinguishable by timing |
 | Login CSRF | Double-submit token in a `SameSite=Strict` cookie, compared in constant time |
 | Placeholder credentials | Refused at boot -- including a `password_hash` a user file supplies for a denylisted password |
@@ -350,12 +355,13 @@ are on the record:
 | Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1`, which trusts the leftmost `X-Forwarded-For` from any peer (no proxy allowlist). See [docs/deploy-tls.md](docs/deploy-tls.md). |
 
 Not covered in v1: multi-factor authentication, account lockout notification,
-a shared throttle store (counters are per-process, so a multi-instance
-deployment needs one), password policy beyond a length floor and the
-placeholder denylist, and automatic certificate management inside the IdP (the shipped HTTPS
-profile uses Caddy's local CA). Real-domain TLS and proxy trust are
-documented in [docs/deploy-tls.md](docs/deploy-tls.md); HSTS and ACME stay
-the operator's responsibility at the reverse proxy.
+a shared throttle store across hosts (counters and lockouts persist across
+restarts in `keystone.db`, but separate hosts each keep their own), password
+policy beyond a length floor and the placeholder denylist, and automatic
+certificate management inside the IdP (the shipped HTTPS profile uses Caddy's
+local CA). Real-domain TLS and proxy trust are documented in
+[docs/deploy-tls.md](docs/deploy-tls.md); HSTS and ACME stay the operator's
+responsibility at the reverse proxy.
 
 ## Security CI
 

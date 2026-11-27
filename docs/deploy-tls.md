@@ -257,10 +257,11 @@ exists, `/setup` is gone.
 
 ## What this does not cover
 
-- **Multi-instance / high availability.** Login-throttle counters are
-  per-process and are not in `keystone.db`. A second replica would not share
-  them; a restart forgets them. v1 expects a single IdP process. (Persisting
-  the throttle is tracked separately.)
+- **Multi-instance / high availability.** Login-throttle counters and
+  lockouts are stored in `keystone.db`, so a restart does not lift a lockout.
+  But attempts still in progress are only tracked by the process handling
+  them, and replicas on separate hosts or volumes do not share the database.
+  v1 expects a single IdP process on one data volume.
 - **An independent security audit or an OIDC conformance certification.**
   Neither exists for Keystone today. See [Security posture](../README.md#security-posture)
   in the README.
