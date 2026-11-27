@@ -25,7 +25,7 @@ The Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15):
 { "ok": true, "service": "keystone-idp", "issuer": "http://localhost:3000", "dev": true }
 ```
 
-`dev` mirrors JS `KEYSTONE_DEV` (`1` / `true` / `yes`).
+`dev` is true only for exact `KEYSTONE_DEV=1` or `KEYSTONE_DEV=true`; any other value is production (see [CHANGELOG](../CHANGELOG.md)).
 
 ## Dependency proposal (security-first)
 

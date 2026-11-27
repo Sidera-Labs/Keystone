@@ -10,7 +10,6 @@ description = "Keystone: a self-hosted OpenID Connect identity provider written 
 # HTTP — well-maintained Tokio stack; prefer over rolling a raw hyper server.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form"] }
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "signal", "time"] }
-tower-http = { version = "0.6", features = ["trace"] }
 
 # Config / JSON
 serde = { version = "1", features = ["derive"] }
@@ -26,8 +25,8 @@ josekit = "0.10"
 rand = "0.8"
 
 # Password verify — bcrypt for JS users.json parity (argon2 later for new hashes)
-bcrypt = "0.16"
-base64 = "0.22"
+bcrypt = "0.19"
+base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 subtle = "2"
 # No-echo password prompt for `keystone-idp user add|passwd`.
@@ -35,7 +34,7 @@ rpassword = "7"
 
 # Provider state on the data volume (JS adapter.js parity). Bundled SQLite:
 # no system library to match, like node:sqlite being built into Node.
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Follow-ons (not wired yet): argon2 (passwords), rustls (TLS)
 
