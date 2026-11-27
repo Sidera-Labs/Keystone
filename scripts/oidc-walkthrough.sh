@@ -8,7 +8,7 @@ ISSUER="${ISSUER:-http://127.0.0.1:3000}"
 CLIENT_ID="${CLIENT_ID:-keystone-demo}"
 CLIENT_SECRET="${DEMO_CLIENT_SECRET:-${CLIENT_SECRET:-}}"
 REDIRECT_URI="${REDIRECT_URI:-http://localhost:8080/callback}"
-USERNAME="${USERNAME:-michael}"
+USERNAME="${USERNAME:-alice}"
 PASSWORD="${KEYSTONE_DEMO_PASSWORD:-${PASSWORD:-}}"
 
 if [[ -z "$PASSWORD" || "$PASSWORD" == "changeme" ]]; then

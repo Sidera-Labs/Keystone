@@ -249,7 +249,7 @@ curl -sS -c cookies.txt -b cookies.txt -D - -o /dev/null \
   -X POST 'http://127.0.0.1:3000/interaction/<uid>/login' \
   -H 'content-type: application/x-www-form-urlencoded' \
   --data-urlencode 'csrf_token=<csrf_token>' \
-  --data-urlencode 'username=michael' \
+  --data-urlencode 'username=alice' \
   --data-urlencode "password=$KEYSTONE_DEMO_PASSWORD"
 ```
 
@@ -327,7 +327,14 @@ docs/deploy-tls.md       Real-domain TLS, proxy trust, and production ISSUER
 
 ## Security posture
 
-What v1 does and does not defend against, so the gaps are on the record:
+To report a vulnerability, see [SECURITY.md](SECURITY.md). Use GitHub's
+private vulnerability reporting; do not open a public issue.
+
+Keystone has no independent security audit and no OpenID Certified / OIDC
+conformance certification. v1 is a single-instance, local-user provider.
+The table below is what it does and does not defend against, so the gaps
+are on the record:
+
 
 | Control | Status |
 | --- | --- |

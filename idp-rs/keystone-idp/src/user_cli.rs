@@ -327,7 +327,7 @@ mod tests {
 
     fn base() -> Users {
         serde_json::from_str(
-            r#"[{"id":"usr_michael","username":"michael","email":"m@x","name":"Michael","email_verified":true,"extra":1}]"#,
+            r#"[{"id":"usr_alice","username":"alice","email":"m@x","name":"Alice","email_verified":true,"extra":1}]"#,
         )
         .unwrap()
     }
@@ -354,7 +354,7 @@ mod tests {
         for bad in ["", "-ann", "ann-", "a b", &"x".repeat(65)] {
             assert!(add_user(base(), bad, GOOD, &f).is_err(), "{bad:?}");
         }
-        assert!(add_user(base(), "michael", GOOD, &f)
+        assert!(add_user(base(), "alice", GOOD, &f)
             .unwrap_err()
             .contains("already exists"));
         assert!(add_user(base(), "ann", "short-pass", &f)
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn passwd_and_remove() {
-        let users = set_password(base(), "michael", GOOD).unwrap();
+        let users = set_password(base(), "alice", GOOD).unwrap();
         assert!(bcrypt::verify(GOOD, users[0]["password_hash"].as_str().unwrap()).unwrap());
         assert!(set_password(base(), "nobody", GOOD)
             .unwrap_err()
@@ -378,7 +378,7 @@ mod tests {
 
         let two = add_user(base(), "ann", GOOD, &Flags::default()).unwrap();
         assert_eq!(remove_user(two, "ann").unwrap().len(), 1);
-        assert!(remove_user(base(), "michael")
+        assert!(remove_user(base(), "alice")
             .unwrap_err()
             .contains("last user"));
         assert!(remove_user(base(), "nobody")
@@ -447,7 +447,7 @@ mod tests {
         let users = add_user(base(), "ann", GOOD, &Flags::default()).unwrap();
         let out = list(&users);
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[0].starts_with("michael ") && lines[0].ends_with("KEYSTONE_DEMO_PASSWORD"));
+        assert!(lines[0].starts_with("alice ") && lines[0].ends_with("KEYSTONE_DEMO_PASSWORD"));
         assert!(lines[1].starts_with("ann ") && lines[1].ends_with("own hash"));
     }
 }

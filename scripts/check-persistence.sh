@@ -10,7 +10,7 @@ PORT="${PERSISTENCE_PORT:-3100}"
 ISSUER="http://127.0.0.1:${PORT}"
 CLIENT_ID="${CLIENT_ID:-keystone-demo}"
 REDIRECT_URI="${REDIRECT_URI:-http://localhost:8080/callback}"
-USERNAME="${USERNAME:-michael}"
+USERNAME="${USERNAME:-alice}"
 PASSWORD="${KEYSTONE_DEMO_PASSWORD:-}"
 IDP_BIN="${IDP_BIN:?Set IDP_BIN to the keystone-idp binary}"
 

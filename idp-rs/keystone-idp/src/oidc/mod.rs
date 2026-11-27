@@ -48,7 +48,7 @@ mod parity_tests {
         let users_path = dir.join("users.json");
         std::fs::write(
             &users_path,
-            r#"[{"id":"usr_michael","username":"michael","email":"michael@keystone.local","name":"Michael Richins","email_verified":true}]"#,
+            r#"[{"id":"usr_alice","username":"alice","email":"alice@example.test","name":"Alice Example","email_verified":true}]"#,
         )
         .unwrap();
         std::env::remove_var("COOKIE_KEYS");
@@ -211,7 +211,7 @@ mod parity_tests {
         let mut browser = Browser::new(&state);
         let uid = browser.start(AUTH).await;
         let csrf = browser.login_page(&uid).await;
-        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let callback = location(&res);
         assert!(callback.starts_with("http://localhost:8080/callback?code="));
@@ -281,8 +281,8 @@ mod parity_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let me = body_json(res).await;
-        assert_eq!(me["sub"], "usr_michael");
-        assert_eq!(me["preferred_username"], "michael");
+        assert_eq!(me["sub"], "usr_alice");
+        assert_eq!(me["preferred_username"], "alice");
         assert_eq!(me["email_verified"], true);
 
         // JWKS verify ID token
@@ -298,7 +298,7 @@ mod parity_tests {
         );
         let verifier = RS256.verifier_from_jwk(&jwk).unwrap();
         let (payload, _) = jwt::decode_with_verifier(&id_token, &verifier).unwrap();
-        assert_eq!(payload.subject(), Some("usr_michael"));
+        assert_eq!(payload.subject(), Some("usr_alice"));
         assert_eq!(payload.issuer(), Some("http://127.0.0.1:3000"));
     }
 
@@ -323,8 +323,8 @@ mod parity_tests {
             peer: browser.peer,
         };
         let (r1, r2) = tokio::join!(
-            tab1.submit(&uid, &csrf, "michael", PASSWORD),
-            tab2.submit(&uid, &csrf, "michael", PASSWORD),
+            tab1.submit(&uid, &csrf, "alice", PASSWORD),
+            tab2.submit(&uid, &csrf, "alice", PASSWORD),
         );
         let statuses = [r1.status(), r2.status()];
         let ok = statuses
@@ -398,9 +398,7 @@ mod parity_tests {
         let uid = browser.start(AUTH).await;
         let csrf = browser.login_page(&uid).await;
 
-        let res = browser
-            .submit(&uid, &csrf, "michael", "wrong-password")
-            .await;
+        let res = browser.submit(&uid, &csrf, "alice", "wrong-password").await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
         let html = body_text(res).await;
@@ -416,7 +414,7 @@ mod parity_tests {
 
         // The interaction survives failures; a correct retry continues the flow.
         let res = browser
-            .submit(&uid, &csrf_from(&html), "michael", PASSWORD)
+            .submit(&uid, &csrf_from(&html), "alice", PASSWORD)
             .await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert!(location(&res).contains("code="));
@@ -429,19 +427,19 @@ mod parity_tests {
         let uid = browser.start(AUTH).await;
         let csrf = browser.login_page(&uid).await;
 
-        let res = browser.submit(&uid, "forged", "michael", PASSWORD).await;
+        let res = browser.submit(&uid, "forged", "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         let html = body_text(res).await;
         assert!(html.contains("This form expired"));
 
         // Cookie gone (e.g. a cross-site POST): the form token alone is not enough.
         browser.jar.remove("ks_csrf");
-        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
         // Fresh page → works.
         let res = browser
-            .submit(&uid, &csrf_from(&body_text(res).await), "michael", PASSWORD)
+            .submit(&uid, &csrf_from(&body_text(res).await), "alice", PASSWORD)
             .await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
     }
@@ -458,12 +456,12 @@ mod parity_tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(set_cookies(&res).is_empty());
         other.jar.insert("ks_csrf".into(), "x".into());
-        let res = other.submit(&uid, "x", "michael", PASSWORD).await;
+        let res = other.submit(&uid, "x", "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
         // The real browser is unaffected.
         let csrf = victim.login_page(&uid).await;
-        let res = victim.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = victim.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
     }
 
@@ -477,7 +475,7 @@ mod parity_tests {
 
         let uid = browser.start(AUTH).await;
         let csrf = browser.login_page(&uid).await;
-        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let res = browser.get(&format!("/interaction/{uid}")).await;
         assert_eq!(
@@ -494,14 +492,12 @@ mod parity_tests {
         let uid = browser.start(AUTH).await;
         let mut csrf = browser.login_page(&uid).await;
         for _ in 0..5 {
-            let res = browser
-                .submit(&uid, &csrf, "michael", "wrong-password")
-                .await;
+            let res = browser.submit(&uid, &csrf, "alice", "wrong-password").await;
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
             csrf = csrf_from(&body_text(res).await);
         }
         // Locked: even the right password is refused, with Retry-After.
-        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         let retry_after: u64 = res.headers()[header::RETRY_AFTER]
             .to_str()
@@ -525,7 +521,7 @@ mod parity_tests {
             forms.push((b, uid, csrf));
         }
         let results = futures_join_all(forms.into_iter().map(|(mut b, uid, csrf)| async move {
-            b.submit(&uid, &csrf, "michael", "wrong-password")
+            b.submit(&uid, &csrf, "alice", "wrong-password")
                 .await
                 .status()
         }))
@@ -544,7 +540,7 @@ mod parity_tests {
         let mut b = Browser::new(&state);
         let uid = b.start(AUTH).await;
         let csrf = b.login_page(&uid).await;
-        let res = b.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = b.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
@@ -590,7 +586,7 @@ mod parity_tests {
         async fn sign_in(&mut self) -> String {
             let uid = self.start(AUTH).await;
             let csrf = self.login_page(&uid).await;
-            let res = self.submit(&uid, &csrf, "michael", PASSWORD).await;
+            let res = self.submit(&uid, &csrf, "alice", PASSWORD).await;
             assert_eq!(res.status(), StatusCode::SEE_OTHER);
             location(&res)
         }
@@ -689,7 +685,7 @@ mod parity_tests {
         let first = browser.jar["ks_session"].clone();
         let uid = browser.start(&format!("{AUTH}&prompt=login")).await;
         let csrf = browser.login_page(&uid).await;
-        browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_ne!(browser.jar["ks_session"], first);
         assert!(
             state.get_session(&first).is_none(),
@@ -920,7 +916,7 @@ mod parity_tests {
         let before = browser.jar["ks_session"].clone();
         let uid = browser.start(&format!("{AUTH}&prompt=login")).await;
         let csrf = browser.login_page(&uid).await;
-        browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_ne!(browser.jar["ks_session"], before);
         // ...the earlier token still works...
         assert_eq!(browser.userinfo_status(&access).await, StatusCode::OK);
@@ -939,7 +935,7 @@ mod parity_tests {
     fn token_for(session_id: &str, client_id: &str, token: &str) -> state::AccessTokenRecord {
         state::AccessTokenRecord {
             token: token.into(),
-            account_id: "usr_michael".into(),
+            account_id: "usr_alice".into(),
             client_id: client_id.into(),
             scope: "openid".into(),
             session_id: session_id.into(),
@@ -950,7 +946,7 @@ mod parity_tests {
     #[test]
     fn signing_in_as_someone_else_revokes_the_previous_accounts_tokens() {
         let state = test_state();
-        let old = state.create_session("usr_michael").unwrap();
+        let old = state.create_session("usr_alice").unwrap();
         assert!(state
             .issue_access_token(token_for(&old.id, "keystone-demo", "t-old"))
             .unwrap());
@@ -965,7 +961,7 @@ mod parity_tests {
     #[test]
     fn declined_logout_keeps_other_clients_tokens_on_the_rotated_session() {
         let state = test_state();
-        let s = state.create_session("usr_michael").unwrap();
+        let s = state.create_session("usr_alice").unwrap();
         assert!(state
             .issue_access_token(token_for(&s.id, "other-app", "t-other"))
             .unwrap());
@@ -980,7 +976,7 @@ mod parity_tests {
     #[test]
     fn no_access_token_for_a_session_that_ended_mid_exchange() {
         let state = test_state();
-        let s = state.create_session("usr_michael").unwrap();
+        let s = state.create_session("usr_alice").unwrap();
         // Logout lands after /token consumed the code but before it stored
         // the access token.
         state.revoke_session_grants(&s.id, None).unwrap();
@@ -1015,7 +1011,7 @@ mod parity_tests {
         );
         // An interaction started before the restart can still be finished.
         let csrf = browser.login_page(&uid).await;
-        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
     }
 
@@ -1030,7 +1026,7 @@ mod parity_tests {
 
         state.refuse_writes();
         // Sign-in: no redirect carrying a code that was never stored, no cookie.
-        let res = browser.submit(&uid, &csrf, "michael", PASSWORD).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(res.headers().get(header::LOCATION).is_none());
         assert!(set_cookies(&res)

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Keystone IdP (Rust strangler). JS idp/ remains the compose default until cutover."
+description = "Keystone: a self-hosted OpenID Connect identity provider written in Rust."
 
 [dependencies]
 # HTTP — well-maintained Tokio stack; prefer over rolling a raw hyper server.

@@ -9,9 +9,9 @@ set -euo pipefail
 ISSUER="${ISSUER:-http://localhost:3000}"
 DEMO_URL="${DEMO_URL:-http://localhost:8080}"
 # Not USERNAME: Windows always sets that to the OS account name.
-USERNAME="${KEYSTONE_USERNAME:-michael}"
+USERNAME="${KEYSTONE_USERNAME:-alice}"
 PASSWORD="${KEYSTONE_DEMO_PASSWORD:-${PASSWORD:-}}"
-EXPECT_SUB="${EXPECT_SUB:-usr_michael}"
+EXPECT_SUB="${EXPECT_SUB:-usr_alice}"
 
 if [[ -z "$PASSWORD" || "$PASSWORD" == "changeme" ]]; then
   echo "Set KEYSTONE_DEMO_PASSWORD (not changeme) before this check." >&2

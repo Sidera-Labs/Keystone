@@ -193,7 +193,7 @@ mod tests {
     use super::*;
 
     fn keys() -> Vec<String> {
-        login_keys("10.0.0.1", "Michael")
+        login_keys("10.0.0.1", "Alice")
     }
 
     #[test]
@@ -218,9 +218,9 @@ mod tests {
         let mut t = Throttle::default();
         let t0 = Instant::now();
         for i in 0..5 {
-            t.record_failure(&login_keys(&format!("10.0.0.{i}"), "michael"), t0);
+            t.record_failure(&login_keys(&format!("10.0.0.{i}"), "alice"), t0);
         }
-        assert!(t.check(&login_keys("192.168.1.1", "MICHAEL"), t0).is_err());
+        assert!(t.check(&login_keys("192.168.1.1", "ALICE"), t0).is_err());
         assert!(t.check(&login_keys("192.168.1.1", "ann"), t0).is_ok());
     }
 
@@ -256,7 +256,7 @@ mod tests {
         }
         assert_eq!(t.begin(&keys(), t0), Err(1));
         // Same username from another address is refused too.
-        assert!(t.begin(&login_keys("10.9.9.9", "michael"), t0).is_err());
+        assert!(t.begin(&login_keys("10.9.9.9", "alice"), t0).is_err());
         for _ in 0..5 {
             t.finish(&keys(), t0, false);
         }

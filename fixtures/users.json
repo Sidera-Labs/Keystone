@@ -1,9 +1,9 @@
 [
   {
-    "id": "usr_michael",
-    "username": "michael",
-    "email": "michael@keystone.local",
-    "name": "Michael Richins",
+    "id": "usr_alice",
+    "username": "alice",
+    "email": "alice@example.test",
+    "name": "Alice Example",
     "email_verified": true
   }
 ]
