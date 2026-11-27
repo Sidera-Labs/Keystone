@@ -67,7 +67,8 @@ The old private `http://idp:3000` hop is dev-only and is not silently allowed in
 production; base Compose permits overriding it with `IDP_INTERNAL_URL` too.
 The localhost/internal-CA Caddy example is **not** a real-domain production
 configuration: arrange DNS, certificate trust and reachability before using it.
-Real-domain TLS/proxy deployment validation remains a separate release gate.
+For that path — ACME, HSTS, public `ISSUER`, and proxy trust — see
+[docs/deploy-tls.md](docs/deploy-tls.md).
 
 Regression checks (Docker Compose v2 required; starts no containers):
 `python3 scripts/check-compose-production.py`.
@@ -167,10 +168,20 @@ IdP moves to `https://localhost:3443` and the demo app to
 `https://localhost:8443`; neither container publishes a port of its own any
 more. The issuer becomes HTTPS, so session and CSRF cookies gain `Secure`.
 
-`KEYSTONE_TRUST_PROXY=1` (set by the overlay) tells the IdP to read the scheme
-and client address from `X-Forwarded-*`. Only set it when something really is
-in front: otherwise a client can spoof its own address and hand itself a fresh
+`KEYSTONE_TRUST_PROXY=1` (set by the overlay) tells the IdP to take the
+client address for the login throttle and first-run setup from the leftmost
+`X-Forwarded-For` entry. It does not read `X-Forwarded-Proto` or
+`X-Forwarded-Host`; cookie `Secure` flags follow the `ISSUER` scheme, which
+the overlay sets to `https://localhost:3443`. Only enable the flag when a
+proxy really is in front and the IdP is not reachable except through it:
+otherwise a client can spoof `X-Forwarded-For` and hand itself a fresh
 login-throttle bucket per request.
+
+That overlay is a localhost lab: Caddy's internal CA and loopback binds. It
+already forces production mode and an HTTPS back-channel URL, but it is not
+a real-domain configuration. For a public certificate, HSTS at the proxy,
+production `ISSUER` settings, and the limits of proxy trust today, see
+[Deploy with a real domain and TLS](docs/deploy-tls.md).
 
 ## Run without Docker
 
@@ -304,6 +315,7 @@ scripts/             curl OIDC walkthrough, demo-app end-to-end, login-throttle 
 docker-compose.yml       IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 docker-compose.tls.yml   Optional Caddy TLS overlay (3443 / 8443)
 Caddyfile                Reverse proxy config for that overlay
+docs/deploy-tls.md       Real-domain TLS, proxy trust, and production ISSUER
 ```
 
 ## Roadmap
@@ -328,13 +340,15 @@ What v1 does and does not defend against, so the gaps are on the record:
 | Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
 | Container | Runs as unprivileged uid 1000; Rust built `--locked` from `Cargo.lock`, Node dependencies from a lockfile with `--ignore-scripts` |
 | Provider state | SQLite on the data volume at mode 0600; survives a restart |
-| Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1` |
+| Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1`, which trusts the leftmost `X-Forwarded-For` from any peer (no proxy allowlist). See [docs/deploy-tls.md](docs/deploy-tls.md). |
 
 Not covered in v1: multi-factor authentication, account lockout notification,
 a shared throttle store (counters are per-process, so a multi-instance
 deployment needs one), password policy beyond a length floor and the
-placeholder denylist, and automatic certificate management for a real domain
-(the HTTPS profile uses Caddy's local CA).
+placeholder denylist, and automatic certificate management inside the IdP (the shipped HTTPS
+profile uses Caddy's local CA). Real-domain TLS and proxy trust are
+documented in [docs/deploy-tls.md](docs/deploy-tls.md); HSTS and ACME stay
+the operator's responsibility at the reverse proxy.
 
 ## Security CI
 
