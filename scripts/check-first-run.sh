@@ -18,10 +18,14 @@ JAR="$(mktemp)"
 BODY="$(mktemp)"
 HDRS="$(mktemp)"
 PID=""
+PID2=""
+DATA_DIR2="$(mktemp -d)"
+PRISM_LINE="To finish setup from another machine, open an SSH tunnel to this host's loopback port"
 
 cleanup() {
   [[ -n "$PID" ]] && kill "$PID" 2>/dev/null || true
-  rm -rf "$DATA_DIR" "$JAR" "$BODY" "$HDRS"
+  [[ -n "$PID2" ]] && kill "$PID2" 2>/dev/null || true
+  rm -rf "$DATA_DIR" "$DATA_DIR2" "$JAR" "$BODY" "$HDRS"
 }
 trap cleanup EXIT
 
@@ -39,11 +43,12 @@ if curl -fsS "$ISSUER/healthz" > /dev/null 2>&1; then
 fi
 
 echo "== Boot with no users and no KEYSTONE_DEMO_PASSWORD"
-# TRUST_PROXY is on so this script also checks that forwarded headers cannot
-# change /setup locality: this process is on loopback, so /setup must still
-# be served even when a client sends X-Forwarded-For.
-env -u KEYSTONE_DEMO_PASSWORD \
-  KEYSTONE_TRUST_PROXY=1 \
+# TRUST_PROXY is on with loopback as the trusted proxy, so this script also
+# checks that forwarded headers cannot change /setup locality: this process
+# is on loopback, so /setup must still be served even when the allowlisted
+# peer forwards a remote X-Forwarded-For.
+env -u KEYSTONE_DEMO_PASSWORD -u KEYSTONE_SETUP_TRUST_GATEWAY \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES=127.0.0.1 \
   ISSUER="$ISSUER" PORT="$PORT" DATA_DIR="$DATA_DIR" USERS_FILE="$DATA_DIR/users.json" \
   "$IDP_BIN" > "$DATA_DIR/idp.log" 2>&1 &
 PID="$!"
@@ -67,6 +72,47 @@ status="$(curl -sS -o "$BODY" -w '%{http_code}' \
   -H 'X-Forwarded-For: 8.8.8.8' -H 'Forwarded: for=127.0.0.1' "$ISSUER/setup")"
 [[ "$status" == 200 ]] || fail "loopback /setup refused because of forwarded headers ($status)"
 echo "ok: loopback /setup still served"
+
+# #84 spoof repro: reach the IdP from this host's non-loopback address, which
+# is a real non-local TCP peer, and claim to be 127.0.0.1.
+OTHER_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub("/.*","",$4); print $4; exit}')"
+if [[ -z "$OTHER_IP" ]]; then
+  fail "no non-loopback IPv4 address to run the /setup spoof repro from"
+fi
+spoof() { # spoof <port> <xff> -> status, body in $BODY
+  curl -sS -o "$BODY" -w '%{http_code}' -H "X-Forwarded-For: $2" "http://${OTHER_IP}:$1/setup"
+}
+
+echo "== Spoofed X-Forwarded-For from a peer not on the allowlist gets 403 (from $OTHER_IP)"
+for xff in 127.0.0.1 "1.2.3.4, 127.0.0.1"; do
+  status="$(spoof "$PORT" "$xff")"
+  [[ "$status" == 403 ]] || fail "non-listed peer with X-Forwarded-For: $xff got $status"
+done
+grep -qF "$PRISM_LINE" "$BODY" || fail "403 /setup page lacks the SSH-tunnel next step"
+grep -qF "<code>keystone-idp user add</code>" "$BODY" || fail "403 /setup page lacks the user add step"
+grep -q 'href=' "$BODY" && fail "403 /setup page links somewhere"
+echo "ok: 403 with the next-step line; no gateway flag, so no gateway exception either"
+
+echo "== Through an allowlisted proxy, a forwarded 127.0.0.1 still gets 403"
+PORT2=$((PORT + 1))
+env -u KEYSTONE_DEMO_PASSWORD -u KEYSTONE_SETUP_TRUST_GATEWAY \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES="127.0.0.1,${OTHER_IP}" \
+  ISSUER="http://127.0.0.1:${PORT2}" PORT="$PORT2" DATA_DIR="$DATA_DIR2" \
+  USERS_FILE="$DATA_DIR2/users.json" "$IDP_BIN" > "$DATA_DIR2/idp.log" 2>&1 &
+PID2="$!"
+for _ in $(seq 1 30); do
+  curl -fsS "http://127.0.0.1:${PORT2}/healthz" > /dev/null 2>&1 && break
+  kill -0 "$PID2" 2>/dev/null || { cat "$DATA_DIR2/idp.log" >&2; fail "allowlisted IdP exited"; }
+  sleep 1
+done
+for xff in 127.0.0.1 "1.2.3.4, 127.0.0.1" "::1"; do
+  status="$(spoof "$PORT2" "$xff")"
+  [[ "$status" == 403 ]] || fail "allowlisted peer with X-Forwarded-For: $xff got $status"
+done
+kill "$PID2" 2>/dev/null || true
+wait "$PID2" 2>/dev/null || true
+PID2=""
+echo "ok: /setup stays on the TCP peer even for an allowlisted proxy"
 
 echo "== Wrong code is refused"
 curl -sS -c "$JAR" -b "$JAR" -o "$BODY" "$ISSUER/setup"

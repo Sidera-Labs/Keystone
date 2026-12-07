@@ -56,7 +56,7 @@ mod tests {
             port: 3000,
             issuer: "http://localhost:3000".into(),
             dev: true,
-            trust_proxy: false,
+            trusted_proxies: Default::default(),
             setup_trust_gateway: false,
         };
         let mut client = ClientConfig::from_env();

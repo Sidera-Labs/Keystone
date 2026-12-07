@@ -86,4 +86,25 @@ run_expect_fail "short production client secret" "DEMO_CLIENT_SECRET is weak" \
 run_expect_fail "short production demo password" "KEYSTONE_DEMO_PASSWORD is weak" \
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD=short-password DEMO_CLIENT_SECRET="$strong_secret"
 
+# #84: forwarded headers need an explicit allowlist, in production and dev.
+run_expect_fail "TRUST_PROXY without an allowlist (production)" "KEYSTONE_TRUST_PROXY is set without KEYSTONE_TRUSTED_PROXIES" \
+  -u KEYSTONE_TRUSTED_PROXIES KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= \
+  DEMO_CLIENT_SECRET="$strong_secret" KEYSTONE_TRUST_PROXY=1
+
+run_expect_fail "TRUST_PROXY with an empty allowlist (production)" "KEYSTONE_TRUST_PROXY is set without KEYSTONE_TRUSTED_PROXIES" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES=" , "
+
+run_expect_fail "TRUST_PROXY without an allowlist (dev)" "KEYSTONE_TRUST_PROXY is set without KEYSTONE_TRUSTED_PROXIES" \
+  -u KEYSTONE_TRUSTED_PROXIES KEYSTONE_DEV=1 KEYSTONE_DEMO_PASSWORD= \
+  DEMO_CLIENT_SECRET=local-demo-secret KEYSTONE_TRUST_PROXY=1
+
+run_expect_fail "allowlist that trusts every address" "trusts every address" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES=0.0.0.0/0
+
+run_expect_fail "malformed allowlist entry" "KEYSTONE_TRUSTED_PROXIES:" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES=caddy
+
 echo "all negative boot cases passed"

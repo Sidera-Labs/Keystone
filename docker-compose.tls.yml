@@ -12,6 +12,11 @@
 services:
   caddy:
     image: caddy:2-alpine
+    # Fixed address on its own network: the IdP believes X-Forwarded-For only
+    # from this one peer (KEYSTONE_TRUSTED_PROXIES below).
+    networks:
+      edge:
+        ipv4_address: 172.30.84.2
     ports:
       - "127.0.0.1:3443:3443"
       - "127.0.0.1:8443:8443"
@@ -25,18 +30,26 @@ services:
 
   idp:
     ports: !reset []
+    networks:
+      - default
+      - edge
     environment:
       # TLS never inherits the lab development opt-in.
       KEYSTONE_DEV: "0"
       ISSUER: https://localhost:3443
       DEMO_REDIRECT_URI: https://localhost:8443/callback
       DEMO_POST_LOGOUT_URI: https://localhost:8443/
-      # Caddy terminates TLS, so the scheme and client address arrive in
-      # X-Forwarded-*. Only safe because there really is a proxy in front.
+      # Caddy terminates TLS, so the client address arrives in
+      # X-Forwarded-For. It counts only from Caddy's fixed address; without
+      # the allowlist the IdP refuses to boot. /setup ignores it regardless.
       KEYSTONE_TRUST_PROXY: "1"
+      KEYSTONE_TRUSTED_PROXIES: 172.30.84.2
 
   demo-app:
     ports: !reset []
+    networks:
+      - default
+      - edge
     environment:
       # TLS never inherits the lab development opt-in.
       KEYSTONE_DEV: "0"
@@ -45,6 +58,19 @@ services:
       IDP_INTERNAL_URL: ${IDP_INTERNAL_URL:?Supply a reachable HTTPS IdP back-channel URL and trusted TLS certificate}
       REDIRECT_URI: https://localhost:8443/callback
       POST_LOGOUT_URI: https://localhost:8443/
+
+networks:
+  # Caddy and the services it fronts. Docker hands out dynamic addresses
+  # only from ip_range (.128-.255), so no other container can take Caddy's
+  # fixed .2 before Caddy starts (it waits on the IdP's health). Change the
+  # subnet if it collides with one of yours, and keep caddy's ipv4_address
+  # (inside the subnet, outside ip_range) and KEYSTONE_TRUSTED_PROXIES in
+  # step with it; scripts/check-compose-production.py checks all of that.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.84.0/24
+          ip_range: 172.30.84.128/25
 
 volumes:
   caddy-data:

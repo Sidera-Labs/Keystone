@@ -6,6 +6,7 @@ pub mod csrf;
 pub mod http;
 pub mod keys;
 pub mod oidc;
+pub mod proxy;
 pub mod security;
 pub mod throttle;
 pub mod user_cli;

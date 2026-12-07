@@ -4,6 +4,18 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Breaking: `KEYSTONE_TRUST_PROXY` needs a trusted-proxy allowlist (#84)
+
+- New `KEYSTONE_TRUSTED_PROXIES` (IPs/CIDRs). `X-Forwarded-For` is read only
+  when the TCP peer is on it, and the client is the rightmost hop that is not
+  a trusted proxy; a malformed header falls back to the peer.
+- `KEYSTONE_TRUST_PROXY` without the list now refuses to boot, in dev too.
+  **Upgrading:** add your proxy's address. The TLS overlay pins Caddy to
+  `172.30.84.2` and lists only that.
+- `/setup` still checks the TCP peer only (#86), so it is `403` behind a
+  proxy; the page now says how to finish setup (SSH tunnel or
+  `keystone-idp user add`).
+
 ### Breaking: development mode is opt-in with an exact value (#74)
 
 - `KEYSTONE_DEV` turns on development mode only when it is exactly `1` or

@@ -45,6 +45,14 @@ mod parity_tests {
 
     /// Runtime over `dir` (keys + users.json there); `store` decides persistence.
     fn state_in(dir: &std::path::Path, store: StateDb) -> AppState {
+        state_in_with(dir, store, Default::default())
+    }
+
+    fn state_in_with(
+        dir: &std::path::Path,
+        store: StateDb,
+        trusted_proxies: crate::proxy::TrustedProxies,
+    ) -> AppState {
         let users_path = dir.join("users.json");
         std::fs::write(
             &users_path,
@@ -63,7 +71,7 @@ mod parity_tests {
             port: 3000,
             issuer: "http://127.0.0.1:3000".into(),
             dev: true,
-            trust_proxy: false,
+            trusted_proxies,
             setup_trust_gateway: false,
         };
         let client = ClientConfig {
@@ -511,6 +519,90 @@ mod parity_tests {
             .unwrap();
         assert!((899..=900).contains(&retry_after));
         assert!(body_text(res).await.contains("Try again in 15 minute(s)"));
+    }
+
+    impl Browser {
+        async fn submit_via(
+            &mut self,
+            uid: &str,
+            csrf: &str,
+            user: &str,
+            pass: &str,
+            xff: &str,
+        ) -> Response {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/interaction/{uid}/login"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", xff);
+            let form = format!("csrf_token={csrf}&username={user}&password={pass}");
+            self.send(req, Body::from(form)).await
+        }
+    }
+
+    /// One wrong password per fresh username from `peer` with `xff(i)`, so
+    /// only the per-IP key can lock; then a sixth username. Returns its status.
+    async fn sixth_attempt_after_five_ip_failures(
+        state: &AppState,
+        peer: &str,
+        xff: impl Fn(usize) -> String,
+    ) -> StatusCode {
+        let mut b = Browser::new(state);
+        b.peer = peer.parse().unwrap();
+        let uid = b.start(AUTH).await;
+        let mut csrf = b.login_page(&uid).await;
+        for i in 0..5 {
+            let res = b
+                .submit_via(&uid, &csrf, &format!("nobody{i}"), "wrong", &xff(i))
+                .await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+            csrf = csrf_from(&body_text(res).await);
+        }
+        b.submit_via(&uid, &csrf, "nobody-else", "wrong", &xff(5))
+            .await
+            .status()
+    }
+
+    fn proxied_state() -> AppState {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        state_in_with(
+            dir.path(),
+            StateDb::in_memory().unwrap(),
+            crate::proxy::TrustedProxies::parse("172.30.84.2").unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn spoofed_leftmost_xff_is_throttled_on_the_real_client() {
+        // Through the allowlisted proxy, rotating the client-written leftmost
+        // hop does not dodge the lockout: the key is the hop Caddy appended.
+        let state = proxied_state();
+        let status = sixth_attempt_after_five_ip_failures(&state, "172.30.84.2:4000", |i| {
+            format!("10.9.9.{i}, 198.51.100.7")
+        })
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // A different real client behind the same proxy is not locked out,
+        // so the key was the client, not the proxy.
+        let mut other = Browser::new(&state);
+        other.peer = "172.30.84.2:4001".parse().unwrap();
+        let uid = other.start(AUTH).await;
+        let csrf = other.login_page(&uid).await;
+        let res = other
+            .submit_via(&uid, &csrf, "fresh", "wrong", "198.51.100.8")
+            .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn untrusted_peer_cannot_rotate_xff_to_dodge_the_lockout() {
+        for state in [proxied_state(), test_state()] {
+            let status = sixth_attempt_after_five_ip_failures(&state, "203.0.113.9:4000", |i| {
+                format!("198.51.100.{i}")
+            })
+            .await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        }
     }
 
     #[tokio::test]
@@ -1177,7 +1269,13 @@ mod parity_tests {
             port: 3000,
             issuer: "http://127.0.0.1:3000".into(),
             dev: true,
-            trust_proxy,
+            // "Proxy on" trusts the remote test peer and loopback, the
+            // strongest case for /setup to ignore forwarded headers.
+            trusted_proxies: if trust_proxy {
+                crate::proxy::TrustedProxies::parse("10.0.0.5, 127.0.0.1, ::1").unwrap()
+            } else {
+                Default::default()
+            },
             setup_trust_gateway,
         };
         let client = ClientConfig {
@@ -1268,6 +1366,13 @@ mod parity_tests {
         let res = remote.get("/setup").await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert!(set_cookies(&res).is_empty());
+        // Prism's next step (#84), with the refusal kept as the heading.
+        let page = body_text(res).await;
+        assert!(page.contains(
+            "<h1>First-run setup is only available from the machine Keystone runs on.</h1>"
+        ));
+        assert!(page.contains("To finish setup from another machine, open an SSH tunnel"));
+        assert!(page.contains("<code>keystone-idp user add</code>"));
         remote.jar.insert("ks_csrf".into(), "x".into());
         let res = remote
             .submit_setup(&setup_fields("x", &code, "ann", ADMIN_PW, ADMIN_PW))
@@ -1278,6 +1383,26 @@ mod parity_tests {
             "even with the right code"
         );
         assert!(!state.is_configured());
+    }
+
+    #[tokio::test]
+    async fn setup_refuses_a_spoofed_xff_from_a_peer_not_on_the_allowlist() {
+        // Allowlist set (10.0.0.5, loopback); 203.0.113.9 is not on it.
+        for gateway in [false, true] {
+            let state = unconfigured_state_with(true, gateway);
+            let mut stranger = Browser::new(&state);
+            stranger.peer = "203.0.113.9:40000".parse().unwrap();
+            for xff in ["127.0.0.1", "::1", "1.2.3.4, 127.0.0.1", "::ffff:127.0.0.1"] {
+                let res = stranger
+                    .get_with_header("/setup", "x-forwarded-for", xff)
+                    .await;
+                assert_eq!(res.status(), StatusCode::FORBIDDEN, "{xff}");
+            }
+            // An IPv4-mapped loopback TCP peer is a genuine local peer.
+            let mut mapped = Browser::new(&state);
+            mapped.peer = "[::ffff:127.0.0.1]:50000".parse().unwrap();
+            assert_eq!(mapped.get("/setup").await.status(), StatusCode::OK);
+        }
     }
 
     #[tokio::test]
@@ -1292,6 +1417,9 @@ mod parity_tests {
                 for (name, value) in [
                     ("x-forwarded-for", "127.0.0.1"),
                     ("x-forwarded-for", "127.0.0.1, 10.0.0.5"),
+                    // Resolves to 127.0.0.1 through the allowlisted peer:
+                    // still not the TCP peer, so still refused.
+                    ("x-forwarded-for", "1.2.3.4, 127.0.0.1"),
                     ("x-forwarded-for", "::1"),
                     ("forwarded", "for=127.0.0.1"),
                     ("x-real-ip", "127.0.0.1"),

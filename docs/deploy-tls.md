@@ -24,8 +24,8 @@ close yourself.
    certificates and does not send `Strict-Transport-Security`.
 
 3. **The IdP must not be reachable except through that proxy.** See
-   [Proxy trust](#proxy-trust). `KEYSTONE_TRUST_PROXY` is a boolean, not an
-   allowlist.
+   [Proxy trust](#proxy-trust). Forwarded headers are believed only from the
+   peers in `KEYSTONE_TRUSTED_PROXIES`.
 
 4. **Session and CSRF cookies become `Secure` when `ISSUER` starts with
    `https:`.** The IdP does not read `X-Forwarded-Proto`, `X-Forwarded-Host`,
@@ -89,9 +89,10 @@ proxy overwrites any client-supplied value. Obtain and renew certificates
 with Certbot or another ACME client. Send HSTS from nginx, for example
 `add_header Strict-Transport-Security "max-age=31536000" always;`.
 
-Keystone does not read `X-Forwarded-Proto`. Configuring the proxy to pass it
-is fine and is Caddy's default, but it has no effect on cookie flags or
-discovery URLs. Those come from `ISSUER`.
+Keystone does not read `X-Forwarded-Proto` or `X-Forwarded-Host`.
+Configuring the proxy to pass them is fine and is Caddy's default, but they
+have no effect on cookie flags or discovery URLs. Those come from `ISSUER`,
+which is pinned in config. Handling them in the IdP is tracked in #85.
 
 ## Ports
 
@@ -109,43 +110,66 @@ For a real domain:
 
 ## Proxy trust
 
-`KEYSTONE_TRUST_PROXY` is off unless the environment value is `1`, `true`, or
-`yes` (case-insensitive, surrounding whitespace ignored).
+Two settings, both required to believe a forwarded client address:
 
-When it is off, the IdP ignores forwarded headers. The login throttle and
-first-run setup see the TCP peer address.
+- `KEYSTONE_TRUST_PROXY`: on when the value is `1`, `true`, or `yes`
+  (case-insensitive, surrounding whitespace ignored).
+- `KEYSTONE_TRUSTED_PROXIES`: the reverse proxies' addresses, as IPs or
+  CIDRs separated by commas or spaces, for example `172.30.84.2` or
+  `10.0.0.0/24, fd00::1`. IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is treated as
+  the IPv4 address.
 
-When it is on, the IdP honors **one** header, and only for the client address
-used by the login throttle and `/setup` locality:
+When `KEYSTONE_TRUST_PROXY` is off, the IdP ignores forwarded headers and the
+login throttle keys on the TCP peer address. A `KEYSTONE_TRUSTED_PROXIES`
+list on its own changes nothing (the IdP logs a warning).
 
-- `X-Forwarded-For`: the **leftmost** non-empty entry, after splitting on
-  commas and trimming, matching Express `trust proxy: true`. If the header is
-  missing or empty, it falls back to the TCP peer.
+**`KEYSTONE_TRUST_PROXY` without an allowlist refuses to boot**, in
+development as well as production:
 
-It does **not** honor `X-Forwarded-Proto`, `X-Forwarded-Host`, or
-`Forwarded`.
+```text
+keystone-idp boot refused: KEYSTONE_TRUST_PROXY is set without KEYSTONE_TRUSTED_PROXIES. ...
+```
 
-### How to restrict trust today
+A malformed entry, or one that trusts every address (`0.0.0.0/0`, `::/0`),
+also refuses to boot. Before #84 the flag alone trusted the leftmost
+`X-Forwarded-For` from any peer; upgrades that set it must add the list.
 
-There is **no** configuration for a list of trusted proxy addresses or
-CIDRs. Turning the flag on trusts `X-Forwarded-For` on every request that
-reaches the process, from any peer.
+When both are set, the client address for the login throttle is worked out
+like this:
 
-The only safe way to use it is:
+1. If the TCP peer is **not** on the allowlist, it is the TCP peer.
+   Forwarded headers are ignored.
+2. Otherwise read `X-Forwarded-For` (several header lines are one list) from
+   **right to left**, skipping entries that are on the allowlist. The first
+   entry that is not a trusted proxy is the client. Entries to its left were
+   written by the client and are never read, so a spoofed leftmost value
+   such as `127.0.0.1` has no effect.
+3. If an entry the walk reaches is not a bare IP address (empty, `ip:port`,
+   `unknown`, not UTF-8), or every entry is a trusted proxy, or the header is
+   missing, it is the TCP peer. A bad header never widens trust.
 
-1. Set `KEYSTONE_TRUST_PROXY=1` only when a reverse proxy really is in front.
-2. Make the IdP unreachable except through that proxy (do not publish
-   `:3000` to the internet or to untrusted networks).
-3. Configure the proxy to **overwrite** `X-Forwarded-For` with the address it
-   actually saw, rather than leaving a client-supplied value at the front.
-   Caddy's `reverse_proxy` overwrites it by default. If a client can set the
-   leftmost entry, they get a fresh throttle bucket on every request, and
-   they may also appear to be a local address for first-run setup (see
-   below).
+The IdP does **not** honor `X-Forwarded-Proto`, `X-Forwarded-Host`, or
+`Forwarded` (see #85). First-run `/setup` never uses any of this; see below.
 
-If you cannot keep the IdP off the public network, leave
-`KEYSTONE_TRUST_PROXY` unset. Throttle keys will then be the proxy's own
-address, which is coarser but not spoofable.
+### Setting the allowlist
+
+List only the proxy that connects to the IdP, as the IdP sees it on the
+network between them. The shipped TLS overlay puts Caddy alone on an `edge`
+network (`172.30.84.0/24`) at the fixed address `172.30.84.2` and sets
+`KEYSTONE_TRUSTED_PROXIES: 172.30.84.2`. The network's `ip_range` is
+`172.30.84.128/25`, so the IdP and demo app get dynamic addresses from that
+upper half and can never take Caddy's address, whatever order the containers
+start in. `scripts/check-compose-production.py` checks that the list is
+exactly Caddy's address, that it is inside the subnet but outside `ip_range`,
+and that no other service claims it. If you change the subnet, change all
+three together.
+
+Still keep the IdP unreachable except through the proxy (do not publish
+`:3000` to the internet or to untrusted networks). Caddy's `reverse_proxy`
+replaces a client-supplied `X-Forwarded-For` with the address it saw unless
+Caddy itself is told to trust upstream proxies; with nginx, use
+`proxy_set_header X-Forwarded-For $remote_addr;` at the edge, or
+`$proxy_add_x_forwarded_for` if you list every inner hop in the allowlist.
 
 ### `KEYSTONE_SETUP_TRUST_GATEWAY`
 
@@ -162,14 +186,35 @@ who can open that port would arrive from the same gateway and could reach
 shipped compose file binds `127.0.0.1:3000` only; keep that bind if you use
 the flag.
 
-If `KEYSTONE_TRUST_PROXY` is also on, setup uses the same `X-Forwarded-For`
-address as the throttle. A spoofed leftmost entry of `127.0.0.1` or the
-gateway would pass the locality check. That is another reason the IdP must
-not be reachable except through a proxy that overwrites the header — and a
-reason to finish first-run setup on loopback before exposing the service,
-then leave `/setup` closed (it is gone once the first admin exists).
+`/setup` checks the **TCP peer only**. Forwarded headers never satisfy it,
+even from an allowlisted proxy: `X-Forwarded-For: 127.0.0.1` (or
+`1.2.3.4, 127.0.0.1`) through Caddy still gets `403`. That means `/setup` is
+always `403` behind the TLS overlay or any other proxy. See
+[First run](#first-run-before-the-tls-overlay).
 
 On a host install (no container), leave the flag unset; loopback is enough.
+
+## First run: before the TLS overlay
+
+Finish first-run setup **before** you add `docker-compose.tls.yml` or put any
+other proxy in front. Behind a proxy every request reaches the IdP from the
+proxy's address, so `/setup` answers `403` with this next step:
+
+> To finish setup from another machine, open an SSH tunnel to this host's
+> loopback port (for example `ssh -L 8080:127.0.0.1:<port> <host>`) and
+> visit `http://127.0.0.1:8080/setup`, or create the first admin on the
+> host with `keystone-idp user add`.
+
+So, in order:
+
+1. Start the default profile (`docker compose up`, plain HTTP on
+   `127.0.0.1:3000`) and copy the setup code from `docker compose logs idp`.
+2. Open `/setup` on the host, or from your machine through the SSH tunnel
+   above (`<port>` is `3000` for the default profile), and create the first
+   admin. Or skip the form and run `keystone-idp user add` on the host
+   (`docker compose exec idp keystone-idp user add <name>`).
+3. Then bring the stack up with the TLS overlay. Once the first admin exists,
+   `/setup` is gone (`404`).
 
 ## HSTS and Secure cookies
 
@@ -229,6 +274,9 @@ services:
       DEMO_REDIRECT_URI: https://app.example.com/callback
       DEMO_POST_LOGOUT_URI: https://app.example.com/
       KEYSTONE_TRUST_PROXY: "1"
+      # Your proxy's address on the network it shares with the IdP. Required:
+      # TRUST_PROXY without it refuses to boot.
+      KEYSTONE_TRUSTED_PROXIES: 172.30.84.2
       # Leave unset unless the IdP port is published on host loopback only.
       KEYSTONE_SETUP_TRUST_GATEWAY: "0"
       KEYSTONE_DEMO_PASSWORD: ""   # first-run setup, or use hashed users
@@ -251,9 +299,9 @@ the public CA / your ACME cert to the demo image) and point
 `IDP_INTERNAL_URL` at that HTTPS URL. Do not turn `KEYSTONE_DEV` on to make a
 plain `http://idp:3000` hop "work" in production.
 
-Complete first-run setup from the host (loopback, with the setup code from
-`docker compose logs idp`) before opening port 443. After the first admin
-exists, `/setup` is gone.
+Complete first-run setup before opening port 443; see
+[First run](#first-run-before-the-tls-overlay). After the first admin exists,
+`/setup` is gone.
 
 ## What this does not cover
 
@@ -265,9 +313,9 @@ exists, `/setup` is gone.
 - **An independent security audit or an OIDC conformance certification.**
   Neither exists for Keystone today. See [Security posture](../README.md#security-posture)
   in the README.
-- **A trusted-proxy allowlist, HSTS from the IdP, or `X-Forwarded-Proto`
-  handling.** Those are gaps in the current code, documented above; close
-  them at the proxy and in how you publish ports.
+- **HSTS from the IdP, or `X-Forwarded-Proto` / `X-Forwarded-Host`
+  handling.** Send HSTS from the proxy (above); the IdP's scheme and host
+  come from `ISSUER`. In-IdP handling is tracked in #85.
 - **The localhost TLS overlay as a production path.** Internal CA and
   loopback binds are for a local lab only, even though the overlay already
   forces production mode and an HTTPS back channel.

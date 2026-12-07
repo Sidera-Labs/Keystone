@@ -6,7 +6,7 @@ The Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15):
 
 | Module | Role |
 |--------|------|
-| `config` | Env-only config (`PORT`, `ISSUER`, `KEYSTONE_DEV`, `KEYSTONE_TRUST_PROXY`) — no secrets in source |
+| `config` | Env-only config (`PORT`, `ISSUER`, `KEYSTONE_DEV`, `KEYSTONE_TRUST_PROXY` + `KEYSTONE_TRUSTED_PROXIES`) — no secrets in source |
 | `security` | Password / client-secret denylists (JS parity) |
 | `keys` | Signing JWKS + cookie keys under `DATA_DIR` |
 | `users` | `users.json` load + bcrypt verify (constant work on unknown users) |

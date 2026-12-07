@@ -23,6 +23,10 @@ pub const CLIENT_SECRET_DENYLIST: &[&str] = &[
 pub struct SecurityError(String);
 
 impl SecurityError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
     pub fn message(&self) -> &str {
         &self.0
     }

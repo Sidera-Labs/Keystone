@@ -93,27 +93,22 @@ fn bound_to_this_browser(headers: &HeaderMap, binding: &str) -> bool {
     tokens_match(&read_cookie(headers, BINDING_COOKIE), binding)
 }
 
-/// Client address for the throttle. Behind a TLS terminator
-/// (`KEYSTONE_TRUST_PROXY`), the leftmost `X-Forwarded-For` entry, as Express
-/// `trust proxy: true` does; otherwise the socket peer.
+/// Client address for the throttle: the TCP peer, or, when that peer is an
+/// allowlisted reverse proxy (`KEYSTONE_TRUSTED_PROXIES`), the rightmost
+/// `X-Forwarded-For` hop that is not one of our proxies (#84).
 pub(super) fn client_ip(
     state: &AppState,
     headers: &HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> String {
-    if state.config.trust_proxy {
-        if let Some(first) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return first.to_string();
-        }
-    }
-    peer.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
-        .unwrap_or_default()
+    peer.map(|Extension(ConnectInfo(addr))| {
+        state
+            .config
+            .trusted_proxies
+            .client_ip(addr.ip(), headers)
+            .to_string()
+    })
+    .unwrap_or_default()
 }
 
 pub async fn get_interaction(

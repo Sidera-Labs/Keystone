@@ -173,14 +173,16 @@ IdP moves to `https://localhost:3443` and the demo app to
 `https://localhost:8443`; neither container publishes a port of its own any
 more. The issuer becomes HTTPS, so session and CSRF cookies gain `Secure`.
 
-`KEYSTONE_TRUST_PROXY=1` (set by the overlay) tells the IdP to take the
-client address for the login throttle and first-run setup from the leftmost
-`X-Forwarded-For` entry. It does not read `X-Forwarded-Proto` or
-`X-Forwarded-Host`; cookie `Secure` flags follow the `ISSUER` scheme, which
-the overlay sets to `https://localhost:3443`. Only enable the flag when a
-proxy really is in front and the IdP is not reachable except through it:
-otherwise a client can spoof `X-Forwarded-For` and hand itself a fresh
-login-throttle bucket per request.
+The overlay sets `KEYSTONE_TRUST_PROXY=1` and `KEYSTONE_TRUSTED_PROXIES` to
+Caddy's fixed address, so the login throttle keys on the client address
+Caddy appends to `X-Forwarded-For` (the rightmost hop that is not a trusted
+proxy), and only for requests that really come from Caddy. The flag without
+the list refuses to boot. First-run `/setup` ignores forwarded headers and is
+`403` behind Caddy, so finish setup on the default profile first (see
+[First run](docs/deploy-tls.md#first-run-before-the-tls-overlay)). The IdP
+does not read `X-Forwarded-Proto` or `X-Forwarded-Host`; cookie `Secure`
+flags follow the `ISSUER` scheme, which the overlay sets to
+`https://localhost:3443`.
 
 That overlay is a localhost lab: Caddy's internal CA and loopback binds. It
 already forces production mode and an HTTPS back-channel URL, but it is not
@@ -352,7 +354,7 @@ are on the record:
 | Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
 | Container | Runs as unprivileged uid 1000; Rust built `--locked` from `Cargo.lock`, Node dependencies from a lockfile with `--ignore-scripts` |
 | Provider state | SQLite on the data volume at mode 0600; survives a restart |
-| Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1`, which trusts the leftmost `X-Forwarded-For` from any peer (no proxy allowlist). See [docs/deploy-tls.md](docs/deploy-tls.md). |
+| Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1` and the TCP peer is in `KEYSTONE_TRUSTED_PROXIES`; then the client is the rightmost `X-Forwarded-For` hop that is not a trusted proxy. The flag without the list refuses to boot. `/setup` never reads them. See [docs/deploy-tls.md](docs/deploy-tls.md#proxy-trust). |
 
 Not covered in v1: multi-factor authentication, account lockout notification,
 a shared throttle store across hosts (counters and lockouts persist across

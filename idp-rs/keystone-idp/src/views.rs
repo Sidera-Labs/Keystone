@@ -193,6 +193,23 @@ pub fn setup_page(csrf_token: &str, return_to: Option<&str>, error: Option<&str>
     layout("Set up Keystone", &body)
 }
 
+/// 403 for `/setup` from another machine (#84): the refusal as the heading,
+/// then Prism's next step (SSH tunnel to loopback, or `keystone-idp user
+/// add`). Plain text in `<code>`, no link back to /setup.
+pub fn setup_not_local_page(heading: &str) -> String {
+    let tunnel = escape_html("ssh -L 8080:127.0.0.1:<port> <host>");
+    layout(
+        "Keystone setup",
+        &format!(
+            "<h1>{heading}</h1>\n      <p>To finish setup from another machine, open an SSH tunnel to \
+this host's loopback port (for example <code>{tunnel}</code>) and visit \
+<code>http://127.0.0.1:8080/setup</code>, or create the first admin on the host with \
+<code>keystone-idp user add</code>.</p>",
+            heading = escape_html(heading),
+        ),
+    )
+}
+
 /// Shown after setup when there is no sign-in to return to.
 pub fn setup_done_page(username: &str) -> String {
     layout(
@@ -275,6 +292,20 @@ mod tests {
         let html = logout_success_page(Some("Keystone Demo App"));
         assert!(html.contains("Your sign-out with Keystone Demo App was successful."));
         assert!(logout_success_page(None).contains("Your sign-out was successful."));
+    }
+
+    #[test]
+    fn setup_not_local_page_gives_the_next_step() {
+        let html = setup_not_local_page("Only here.");
+        assert!(html.contains("<h1>Only here.</h1>"));
+        assert!(html.contains(
+            "<p>To finish setup from another machine, open an SSH tunnel to this host's loopback \
+port (for example <code>ssh -L 8080:127.0.0.1:&lt;port&gt; &lt;host&gt;</code>) and visit \
+<code>http://127.0.0.1:8080/setup</code>, or create the first admin on the host with \
+<code>keystone-idp user add</code>.</p>"
+        ));
+        assert!(!html.contains("<port>") && !html.contains("<host>"));
+        assert!(!html.contains("href="), "no link back to /setup");
     }
 
     #[test]

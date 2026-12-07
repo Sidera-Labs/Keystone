@@ -3,7 +3,7 @@
 //!
 //! Two locks keep a stranger from claiming the IdP first: the request must
 //! come from this machine (the TCP peer address; forwarded headers are
-//! ignored even when `KEYSTONE_TRUST_PROXY` is set), and it must carry the
+//! ignored even when `KEYSTONE_TRUST_PROXY` and an allowlist are set), and it must carry the
 //! one-time setup code the IdP printed to its log at boot. Wrong codes count
 //! against the login throttle.
 //! The code is consumed atomically when the admin is written, so two racing
@@ -25,7 +25,7 @@ use super::state::AppState;
 use crate::csrf::{csrf_cookie_at, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
 use crate::user_cli::{add_user, read_users_file, write_users_file, Flags};
 use crate::users::load_users;
-use crate::views::{error_page, percent_encode, setup_done_page, setup_page};
+use crate::views::{error_page, percent_encode, setup_done_page, setup_not_local_page, setup_page};
 
 const NOT_LOCAL: &str = "First-run setup is only available from the machine Keystone runs on.";
 const DONE: &str = "Keystone is already set up.";
@@ -79,7 +79,10 @@ fn gate(state: &AppState, peer: Peer) -> Result<IpAddr, Box<Response>> {
     }
     match socket_peer_ip(peer) {
         Some(ip) if state.is_local(Some(ip)) => Ok(ip),
-        _ => Err(Box::new(html(StatusCode::FORBIDDEN, error_page(NOT_LOCAL)))),
+        _ => Err(Box::new(html(
+            StatusCode::FORBIDDEN,
+            setup_not_local_page(NOT_LOCAL),
+        ))),
     }
 }
 

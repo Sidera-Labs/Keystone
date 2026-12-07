@@ -280,7 +280,8 @@ impl OidcRuntime {
     /// container's gateway when `KEYSTONE_SETUP_TRUST_GATEWAY` is set).
     /// `/setup` passes the TCP peer here, never a forwarded header.
     pub fn is_local(&self, ip: Option<IpAddr>) -> bool {
-        ip.is_some_and(|ip| ip.is_loopback() || self.local_ips.contains(&ip))
+        ip.map(crate::proxy::normalize)
+            .is_some_and(|ip| ip.is_loopback() || self.local_ips.contains(&ip))
     }
 
     /// Extra `/setup` allowlist entries (the default gateway when that flag

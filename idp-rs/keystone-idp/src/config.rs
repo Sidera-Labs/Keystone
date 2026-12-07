@@ -5,6 +5,7 @@
 
 use std::env;
 
+use crate::proxy::TrustedProxies;
 use crate::security::{assert_boot_secrets, SecurityError};
 
 /// HTTP-facing process config (safe for axum `State`). No secrets.
@@ -13,8 +14,10 @@ pub struct Config {
     pub port: u16,
     pub issuer: String,
     pub dev: bool,
-    /// `KEYSTONE_TRUST_PROXY`: take the client address from `X-Forwarded-For`.
-    pub trust_proxy: bool,
+    /// `KEYSTONE_TRUST_PROXY` + `KEYSTONE_TRUSTED_PROXIES`: TCP peers whose
+    /// `X-Forwarded-For` names the client (rightmost untrusted hop). Empty
+    /// means forwarded headers are ignored. Never used by `/setup`.
+    pub trusted_proxies: TrustedProxies,
     /// `KEYSTONE_SETUP_TRUST_GATEWAY`: first-run setup also accepts the
     /// container's default gateway as a TCP peer (compose publishes on host
     /// loopback only). Never compared against forwarded headers.
@@ -33,7 +36,10 @@ impl Config {
             .unwrap_or(3000);
         let issuer = env::var("ISSUER").unwrap_or_else(|_| format!("http://localhost:{port}"));
         let dev = dev_mode(env::var("KEYSTONE_DEV").ok().as_deref());
-        let trust_proxy = env_flag("KEYSTONE_TRUST_PROXY");
+        let trusted_proxies = trusted_proxies(
+            env_flag("KEYSTONE_TRUST_PROXY"),
+            &env::var("KEYSTONE_TRUSTED_PROXIES").unwrap_or_default(),
+        )?;
         let setup_trust_gateway = env_flag("KEYSTONE_SETUP_TRUST_GATEWAY");
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
@@ -45,7 +51,7 @@ impl Config {
             port,
             issuer,
             dev,
-            trust_proxy,
+            trusted_proxies,
             setup_trust_gateway,
         })
     }
@@ -54,6 +60,32 @@ impl Config {
 /// Development is opt-in: only the exact values `1` and `true` enable it.
 fn dev_mode(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "true"))
+}
+
+/// Forwarded headers need both the opt-in and an explicit allowlist. The
+/// opt-in alone used to trust any peer's `X-Forwarded-For`; now it refuses
+/// to boot, in development too.
+fn trusted_proxies(trust_proxy: bool, list: &str) -> Result<TrustedProxies, SecurityError> {
+    let parsed = TrustedProxies::parse(list)
+        .map_err(|e| SecurityError::new(format!("KEYSTONE_TRUSTED_PROXIES: {e}")))?;
+    if !trust_proxy {
+        if !parsed.is_empty() {
+            tracing::warn!(
+                "KEYSTONE_TRUSTED_PROXIES is set but KEYSTONE_TRUST_PROXY is not; \
+                 forwarded headers stay ignored"
+            );
+        }
+        return Ok(TrustedProxies::default());
+    }
+    if parsed.is_empty() {
+        return Err(SecurityError::new(
+            "KEYSTONE_TRUST_PROXY is set without KEYSTONE_TRUSTED_PROXIES. \
+List the reverse proxy's IPs or CIDRs (for example KEYSTONE_TRUSTED_PROXIES=172.30.84.2), \
+or unset KEYSTONE_TRUST_PROXY; the IdP will not trust X-Forwarded-For from any peer.",
+        ));
+    }
+    tracing::info!(trusted_proxies = %parsed, "X-Forwarded-For honored only from these peers");
+    Ok(parsed)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -91,12 +123,28 @@ mod tests {
     }
 
     #[test]
+    fn trust_proxy_needs_an_allowlist() {
+        let err = trusted_proxies(true, "").unwrap_err();
+        assert!(err.message().contains("KEYSTONE_TRUSTED_PROXIES"));
+        assert!(trusted_proxies(true, " , ").is_err());
+        assert!(trusted_proxies(true, "0.0.0.0/0").is_err());
+        assert!(trusted_proxies(true, "caddy").is_err());
+        // A bad list is refused even with the flag off.
+        assert!(trusted_proxies(false, "caddy").is_err());
+        let ok = trusted_proxies(true, "172.30.84.2").unwrap();
+        assert!(ok.contains("172.30.84.2".parse().unwrap()));
+        // The list alone does not turn forwarded headers on.
+        assert!(trusted_proxies(false, "172.30.84.2").unwrap().is_empty());
+        assert!(trusted_proxies(false, "").unwrap().is_empty());
+    }
+
+    #[test]
     fn http_config_has_no_secret_fields() {
         let cfg = Config {
             port: 3000,
             issuer: "http://localhost:3000".into(),
             dev: false,
-            trust_proxy: false,
+            trusted_proxies: TrustedProxies::default(),
             setup_trust_gateway: false,
         };
         let debug = format!("{cfg:?}");
