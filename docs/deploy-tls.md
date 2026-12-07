@@ -116,8 +116,9 @@ Two settings, both required to believe a forwarded client address:
   (case-insensitive, surrounding whitespace ignored).
 - `KEYSTONE_TRUSTED_PROXIES`: the reverse proxies' addresses, as IPs or
   CIDRs separated by commas or spaces, for example `172.30.84.2` or
-  `10.0.0.0/24, fd00::1`. IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is treated as
-  the IPv4 address.
+  `10.0.0.0/8, fd00::1`. IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is treated as
+  the IPv4 address. Each CIDR must be at least /8 (IPv4, including mapped
+  ranges) or /32 (IPv6). A bare IP is /32 or /128 and always qualifies.
 
 When `KEYSTONE_TRUST_PROXY` is off, the IdP ignores forwarded headers and the
 login throttle keys on the TCP peer address. A `KEYSTONE_TRUSTED_PROXIES`
@@ -130,9 +131,21 @@ development as well as production:
 keystone-idp boot refused: KEYSTONE_TRUST_PROXY is set without KEYSTONE_TRUSTED_PROXIES. ...
 ```
 
-A malformed entry, or one that trusts every address (`0.0.0.0/0`, `::/0`),
-also refuses to boot. Before #84 the flag alone trusted the leftmost
-`X-Forwarded-For` from any peer; upgrades that set it must add the list.
+A malformed entry, one that trusts every address (`0.0.0.0/0`, `::/0`), or
+one broader than /8 (IPv4) or /32 (IPv6) also refuses to boot. The refusal
+names the entry and the limit, for example:
+
+```text
+keystone-idp boot refused: KEYSTONE_TRUSTED_PROXIES: `0.0.0.0/1` is broader than /8 (IPv4); list only the reverse proxy
+```
+
+That closes the gap where a split such as `0.0.0.0/1,128.0.0.0/1` (or
+`::/1,8000::/1`) covered a whole family without a literal `/0`. An
+IPv4-mapped range is checked after mapping, so `::ffff:0:0/97` is an IPv4
+/1 and is refused the same way. `10.0.0.0/8` and a single proxy address
+such as `172.30.84.2` are fine. Before #84 the flag alone trusted the
+leftmost `X-Forwarded-For` from any peer; upgrades that set it must add a
+list that meets this limit.
 
 When both are set, the client address for the login throttle is worked out
 like this:

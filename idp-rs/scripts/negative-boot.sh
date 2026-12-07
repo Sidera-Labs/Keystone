@@ -36,6 +36,39 @@ run_expect_fail() {
   echo "ok: exited $status with boot refused ($expected)"
 }
 
+run_expect_listen() {
+  local name="$1"
+  shift
+  echo "== boots: $name =="
+  local port log pid i
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+  log=$(mktemp)
+  env "$@" PORT="$port" "$binary" >"$log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 40); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "exited before listen for $name" >&2
+      cat "$log" >&2
+      rm -f "$log"
+      exit 1
+    fi
+    if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      rm -f "$log"
+      echo "ok: listened with a valid allowlist"
+      return 0
+    fi
+    sleep 0.2
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  echo "did not become healthy for $name" >&2
+  cat "$log" >&2
+  rm -f "$log"
+  exit 1
+}
+
 # Build once
 cargo build -q -p keystone-idp
 binary="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/keystone-idp"
@@ -106,5 +139,23 @@ run_expect_fail "allowlist that trusts every address" "trusts every address" \
 run_expect_fail "malformed allowlist entry" "KEYSTONE_TRUSTED_PROXIES:" \
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
   KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES=caddy
+
+# #90: a /1 split covers the whole family without a literal /0.
+run_expect_fail "IPv4 /1 split covers every address" '`0.0.0.0/1` is broader than /8 (IPv4)' \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='0.0.0.0/1,128.0.0.0/1'
+
+run_expect_fail "IPv6 /1 split covers every address" '`::/1` is broader than /32 (IPv6)' \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='::/1,8000::/1'
+
+run_expect_fail "mapped IPv6 range broader than IPv4 /8" '`::ffff:0:0/97` is broader than /8 (IPv4)' \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='::ffff:0:0/97'
+
+# A legitimate list (compose address plus RFC1918 /8) must still boot.
+run_expect_listen "compose address and 10.0.0.0/8 still boot" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='172.30.84.2,10.0.0.0/8'
 
 echo "all negative boot cases passed"

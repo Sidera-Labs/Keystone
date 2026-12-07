@@ -15,6 +15,11 @@ use std::net::IpAddr;
 
 use axum::http::HeaderMap;
 
+/// Shortest prefix the allowlist will take. Wider than this (a /1 split, a
+/// mapped `::ffff:0:0/97`) is how a `/0` guard is walked around (#90).
+const MIN_IPV4_PREFIX: u8 = 8;
+const MIN_IPV6_PREFIX: u8 = 32;
+
 /// One allowlist entry: an address and prefix length (a bare IP is /32 or /128).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cidr {
@@ -53,6 +58,19 @@ impl Cidr {
                 "`{entry}` trusts every address; list only the reverse proxy"
             ));
         }
+        // After mapping, IPv4-mapped entries use the IPv4 floor. /8 and /32
+        // are wide enough for a real proxy network (10.0.0.0/8 still boots)
+        // and tight enough that a /1 split cannot cover the whole family.
+        let (min, family) = if net.is_ipv4() {
+            (MIN_IPV4_PREFIX, "IPv4")
+        } else {
+            (MIN_IPV6_PREFIX, "IPv6")
+        };
+        if prefix < min {
+            return Err(format!(
+                "`{entry}` is broader than /{min} ({family}); list only the reverse proxy"
+            ));
+        }
         Ok(Self { net, prefix })
     }
 
@@ -89,8 +107,9 @@ pub fn normalize(ip: IpAddr) -> IpAddr {
 pub struct TrustedProxies(Vec<Cidr>);
 
 impl TrustedProxies {
-    /// Comma- or whitespace-separated IPs and CIDRs. Any bad entry, or one
-    /// that trusts every address (`/0`), is an error: no partial allowlist.
+    /// Comma- or whitespace-separated IPs and CIDRs. Any bad entry, one
+    /// that trusts every address (`/0`), or one broader than /8 (IPv4,
+    /// including IPv4-mapped) or /32 (IPv6), is an error: no partial list.
     pub fn parse(value: &str) -> Result<Self, String> {
         value
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -168,15 +187,15 @@ mod tests {
 
     #[test]
     fn parses_ips_and_cidrs() {
-        let list = TrustedProxies::parse(" 10.0.0.0/8, 172.30.84.2 fd00::/8\t::1 ").unwrap();
+        let list = TrustedProxies::parse(" 10.0.0.0/8, 172.30.84.2 fd00::/32\t::1 ").unwrap();
         assert_eq!(
             list.to_string(),
-            "10.0.0.0/8,172.30.84.2/32,fd00::/8,::1/128"
+            "10.0.0.0/8,172.30.84.2/32,fd00::/32,::1/128"
         );
         assert!(list.contains(ip("10.200.1.1")));
         assert!(!list.contains(ip("11.0.0.1")));
-        assert!(list.contains(ip("fd12::1")));
-        assert!(!list.contains(ip("fe80::1")));
+        assert!(list.contains(ip("fd00:0:1::1")));
+        assert!(!list.contains(ip("fd01::1")));
         assert!(TrustedProxies::parse("").unwrap().is_empty());
         assert!(TrustedProxies::parse(" , ").unwrap().is_empty());
     }
@@ -193,9 +212,42 @@ mod tests {
             "::/0",
             "10.0.0.1, nope",
             "10.0.0.1:443",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "10.0.0.0/7",
+            "::/1",
+            "8000::/1",
+            "::/31",
+            "fd00::/8",
+            // Mapped /97 is IPv4 /1 after subtracting 96.
+            "::ffff:0:0/97",
+            "::ffff:0.0.0.0/100",
         ] {
             assert!(TrustedProxies::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rejects_wide_prefixes_and_names_the_entry_and_limit() {
+        let err = TrustedProxies::parse("0.0.0.0/1,128.0.0.0/1").unwrap_err();
+        assert!(err.contains("`0.0.0.0/1`"), "{err}");
+        assert!(err.contains("/8"), "{err}");
+        assert!(err.contains("IPv4"), "{err}");
+        let err = TrustedProxies::parse("::/1,8000::/1").unwrap_err();
+        assert!(err.contains("`::/1`"), "{err}");
+        assert!(err.contains("/32"), "{err}");
+        assert!(err.contains("IPv6"), "{err}");
+        let err = TrustedProxies::parse("::ffff:0:0/97").unwrap_err();
+        assert!(err.contains("`::ffff:0:0/97`"), "{err}");
+        assert!(err.contains("/8"), "{err}");
+        assert!(err.contains("IPv4"), "{err}");
+        // A mapped /104 is IPv4 /8 and is allowed; /8 itself still boots.
+        let ok =
+            TrustedProxies::parse("172.30.84.2, 10.0.0.0/8, ::ffff:10.0.0.0/104, 2001:db8::/32")
+                .unwrap();
+        assert!(ok.contains(ip("10.9.9.9")));
+        assert!(ok.contains(ip("172.30.84.2")));
+        assert!(ok.contains(ip("2001:db8::1")));
     }
 
     #[test]

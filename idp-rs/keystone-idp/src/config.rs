@@ -128,7 +128,14 @@ mod tests {
         assert!(err.message().contains("KEYSTONE_TRUSTED_PROXIES"));
         assert!(trusted_proxies(true, " , ").is_err());
         assert!(trusted_proxies(true, "0.0.0.0/0").is_err());
+        let err = trusted_proxies(true, "0.0.0.0/1,128.0.0.0/1").unwrap_err();
+        assert!(err.message().contains("`0.0.0.0/1`"));
+        assert!(err.message().contains("/8"));
+        assert!(trusted_proxies(true, "::/1,8000::/1").is_err());
+        assert!(trusted_proxies(true, "::ffff:0:0/97").is_err());
         assert!(trusted_proxies(true, "caddy").is_err());
+        let ok = trusted_proxies(true, "172.30.84.2, 10.0.0.0/8").unwrap();
+        assert!(ok.contains("10.1.2.3".parse().unwrap()));
         // A bad list is refused even with the flag off.
         assert!(trusted_proxies(false, "caddy").is_err());
         let ok = trusted_proxies(true, "172.30.84.2").unwrap();

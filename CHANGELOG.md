@@ -4,6 +4,12 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### `KEYSTONE_TRUSTED_PROXIES` refuses prefixes broader than /8 (IPv4) or /32 (IPv6) (#90)
+
+- A `/1` split such as `0.0.0.0/1,128.0.0.0/1` (or the IPv6 and
+  IPv4-mapped equivalents) no longer boots. The error names the entry and
+  the limit. `10.0.0.0/8` and a single proxy address are still accepted.
+
 ### Breaking: `KEYSTONE_TRUST_PROXY` needs a trusted-proxy allowlist (#84)
 
 - New `KEYSTONE_TRUSTED_PROXIES` (IPs/CIDRs). `X-Forwarded-For` is read only
