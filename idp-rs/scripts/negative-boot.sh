@@ -158,4 +158,9 @@ run_expect_listen "compose address and 10.0.0.0/8 still boot" \
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
   KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='172.30.84.2,10.0.0.0/8'
 
+# #85: HSTS max-age must be whole seconds.
+run_expect_fail "invalid KEYSTONE_HSTS_MAX_AGE" "KEYSTONE_HSTS_MAX_AGE must be a whole number of seconds" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_HSTS_MAX_AGE=1year
+
 echo "all negative boot cases passed"

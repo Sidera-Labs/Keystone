@@ -180,8 +180,9 @@ proxy), and only for requests that really come from Caddy. The flag without
 the list refuses to boot. First-run `/setup` ignores forwarded headers and is
 `403` behind Caddy, so finish setup on the default profile first (see
 [First run](docs/deploy-tls.md#first-run-before-the-tls-overlay)). The IdP
-does not read `X-Forwarded-Proto` or `X-Forwarded-Host`; cookie `Secure`
-flags follow the `ISSUER` scheme, which the overlay sets to
+reads `X-Forwarded-Proto` and `X-Forwarded-Host` only from an allowlisted
+proxy, and only for its debug log; cookie `Secure` flags and HSTS follow the
+`ISSUER` scheme, which the overlay sets to
 `https://localhost:3443`.
 
 That overlay is a localhost lab: Caddy's internal CA and loopback binds. It

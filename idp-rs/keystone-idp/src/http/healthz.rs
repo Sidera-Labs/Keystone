@@ -58,6 +58,7 @@ mod tests {
             dev: true,
             trusted_proxies: Default::default(),
             setup_trust_gateway: false,
+            hsts_max_age: None,
         };
         let mut client = ClientConfig::from_env();
         client.client_secret = "ci-test-client-secret".into();

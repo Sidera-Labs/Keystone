@@ -22,6 +22,10 @@ pub struct Config {
     /// container's default gateway as a TCP peer (compose publishes on host
     /// loopback only). Never compared against forwarded headers.
     pub setup_trust_gateway: bool,
+    /// `KEYSTONE_HSTS_MAX_AGE`: seconds in `Strict-Transport-Security`.
+    /// `None` = default (one year). Sent only when `ISSUER` is `https:` and
+    /// not in development; `Some(0)` turns it off (#85).
+    pub hsts_max_age: Option<u64>,
 }
 
 impl Config {
@@ -41,6 +45,7 @@ impl Config {
             &env::var("KEYSTONE_TRUSTED_PROXIES").unwrap_or_default(),
         )?;
         let setup_trust_gateway = env_flag("KEYSTONE_SETUP_TRUST_GATEWAY");
+        let hsts_max_age = hsts_max_age(env::var("KEYSTONE_HSTS_MAX_AGE").ok().as_deref())?;
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
@@ -53,6 +58,7 @@ impl Config {
             dev,
             trusted_proxies,
             setup_trust_gateway,
+            hsts_max_age,
         })
     }
 }
@@ -86,6 +92,23 @@ or unset KEYSTONE_TRUST_PROXY; the IdP will not trust X-Forwarded-For from any p
     }
     tracing::info!(trusted_proxies = %parsed, "X-Forwarded-For honored only from these peers");
     Ok(parsed)
+}
+
+/// Default `Strict-Transport-Security` max-age: one year, as in the
+/// `docs/deploy-tls.md` proxy examples.
+pub const DEFAULT_HSTS_MAX_AGE: u64 = 31_536_000;
+
+/// `KEYSTONE_HSTS_MAX_AGE`: unset or empty is the default; otherwise whole
+/// seconds (`0` disables HSTS). Anything else refuses to boot.
+fn hsts_max_age(value: Option<&str>) -> Result<Option<u64>, SecurityError> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) => v.parse::<u64>().map(Some).map_err(|_| {
+            SecurityError::new(format!(
+                "KEYSTONE_HSTS_MAX_AGE must be a whole number of seconds (0 disables HSTS), got `{v}`"
+            ))
+        }),
+    }
 }
 
 fn env_flag(name: &str) -> bool {
@@ -146,6 +169,17 @@ mod tests {
     }
 
     #[test]
+    fn hsts_max_age_parsing() {
+        assert_eq!(hsts_max_age(None).unwrap(), None);
+        assert_eq!(hsts_max_age(Some("")).unwrap(), None);
+        assert_eq!(hsts_max_age(Some(" 0 ")).unwrap(), Some(0));
+        assert_eq!(hsts_max_age(Some("600")).unwrap(), Some(600));
+        for bad in ["-1", "1y", "3.5", "abc"] {
+            assert!(hsts_max_age(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn http_config_has_no_secret_fields() {
         let cfg = Config {
             port: 3000,
@@ -153,6 +187,7 @@ mod tests {
             dev: false,
             trusted_proxies: TrustedProxies::default(),
             setup_trust_gateway: false,
+            hsts_max_age: None,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.to_ascii_lowercase().contains("password"));

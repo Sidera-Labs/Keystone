@@ -164,6 +164,98 @@ impl fmt::Display for TrustedProxies {
     }
 }
 
+/// Scheme a trusted proxy reports in `X-Forwarded-Proto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardedProto {
+    Http,
+    Https,
+}
+
+/// One value per header entry, split on commas, trimmed, lowercased.
+/// `None` if any value is not valid UTF-8.
+fn header_hops(headers: &HeaderMap, name: &str) -> Option<Vec<String>> {
+    let mut hops = Vec::new();
+    for value in headers.get_all(name) {
+        let value = value.to_str().ok()?;
+        hops.extend(value.split(',').map(|h| h.trim().to_ascii_lowercase()));
+    }
+    Some(hops)
+}
+
+impl TrustedProxies {
+    /// `X-Forwarded-Proto`, only when the TCP peer is an allowlisted proxy
+    /// and every entry agrees on `http` or `https`. Anything else (untrusted
+    /// peer, missing, malformed, conflicting hops) is `None` (#85).
+    pub fn forwarded_proto(&self, peer: IpAddr, headers: &HeaderMap) -> Option<ForwardedProto> {
+        if !self.contains(normalize(peer)) {
+            return None;
+        }
+        let hops = header_hops(headers, "x-forwarded-proto")?;
+        let mut proto = None;
+        for hop in &hops {
+            let this = match hop.as_str() {
+                "http" => ForwardedProto::Http,
+                "https" => ForwardedProto::Https,
+                _ => return None,
+            };
+            if proto.is_some_and(|p| p != this) {
+                return None;
+            }
+            proto = Some(this);
+        }
+        proto
+    }
+
+    /// `X-Forwarded-Host`, only when the TCP peer is an allowlisted proxy
+    /// and every entry is the same valid `host[:port]`. Otherwise `None`.
+    pub fn forwarded_host(&self, peer: IpAddr, headers: &HeaderMap) -> Option<String> {
+        if !self.contains(normalize(peer)) {
+            return None;
+        }
+        let hops = header_hops(headers, "x-forwarded-host")?;
+        let first = hops.first()?;
+        if !valid_host(first) || hops.iter().any(|h| h != first) {
+            return None;
+        }
+        Some(first.clone())
+    }
+}
+
+/// `host` or `host:port`: letters, digits, `-`, `.`, `_`, or a bracketed
+/// IPv6 literal, with an optional numeric port. No userinfo, path or spaces.
+fn valid_host(value: &str) -> bool {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match after.strip_prefix(':') {
+            Some(p) => ("", Some(p)),
+            None if after.is_empty() => ("", None),
+            None => return false,
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (value, None),
+        }
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    // A bracketed IPv6 literal was validated above and leaves `host` empty.
+    let bracketed = value.starts_with('[');
+    (bracketed || !host.is_empty())
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +444,80 @@ mod tests {
             HeaderValue::from_bytes(b"198.51.100.7\xff").unwrap(),
         );
         assert_eq!(p.client_ip(proxy, &h), proxy);
+    }
+
+    fn hdr(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn forwarded_proto_and_host_only_from_a_trusted_peer() {
+        let p = caddy();
+        let proxy = ip("172.30.84.2");
+        let stranger = ip("203.0.113.9");
+        let h = hdr(&[
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "idp.example.com"),
+        ]);
+        assert_eq!(p.forwarded_proto(proxy, &h), Some(ForwardedProto::Https));
+        assert_eq!(
+            p.forwarded_host(proxy, &h).as_deref(),
+            Some("idp.example.com")
+        );
+        // Untrusted peer: ignored even with a well-formed value.
+        assert_eq!(p.forwarded_proto(stranger, &h), None);
+        assert_eq!(p.forwarded_host(stranger, &h), None);
+        // No allowlist at all.
+        let none = TrustedProxies::default();
+        assert_eq!(none.forwarded_proto(proxy, &h), None);
+        assert_eq!(none.forwarded_host(proxy, &h), None);
+        // Mapped peer matches the IPv4 entry.
+        assert_eq!(
+            p.forwarded_proto(ip("::ffff:172.30.84.2"), &h),
+            Some(ForwardedProto::Https)
+        );
+    }
+
+    #[test]
+    fn forwarded_proto_and_host_reject_conflicts_and_garbage() {
+        let p = caddy();
+        let proxy = ip("172.30.84.2");
+        for bad in ["", "ftp", "https, http", "https,", "http s"] {
+            let h = hdr(&[("x-forwarded-proto", bad)]);
+            assert_eq!(p.forwarded_proto(proxy, &h), None, "{bad:?}");
+        }
+        let h = hdr(&[
+            ("x-forwarded-proto", "HTTPS"),
+            ("x-forwarded-proto", "https"),
+        ]);
+        assert_eq!(p.forwarded_proto(proxy, &h), Some(ForwardedProto::Https));
+        for bad in [
+            "",
+            "idp.example.com, evil.example",
+            "user@idp.example.com",
+            "idp.example.com/path",
+            "idp.example.com:99999",
+            "[::1",
+            "idp example",
+        ] {
+            let h = hdr(&[("x-forwarded-host", bad)]);
+            assert_eq!(p.forwarded_host(proxy, &h), None, "{bad:?}");
+        }
+        for ok in [
+            "idp.example.com",
+            "idp.example.com:8443",
+            "[2001:db8::1]:443",
+            "[::1]",
+        ] {
+            let h = hdr(&[("x-forwarded-host", ok)]);
+            assert_eq!(p.forwarded_host(proxy, &h).as_deref(), Some(ok), "{ok}");
+        }
     }
 }

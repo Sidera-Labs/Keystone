@@ -73,6 +73,7 @@ mod parity_tests {
             dev: true,
             trusted_proxies,
             setup_trust_gateway: false,
+            hsts_max_age: None,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -1112,6 +1113,145 @@ mod parity_tests {
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
     }
 
+    /// A runtime with the given issuer, dev flag, allowlist and HSTS setting.
+    fn state_for_hsts(
+        issuer: &str,
+        dev: bool,
+        proxies: &str,
+        hsts_max_age: Option<u64>,
+    ) -> AppState {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let base = state_in_with(
+            dir.path(),
+            StateDb::in_memory().unwrap(),
+            crate::proxy::TrustedProxies::parse(proxies).unwrap(),
+        );
+        let mut config = base.config.clone();
+        config.issuer = issuer.into();
+        config.dev = dev;
+        config.hsts_max_age = hsts_max_age;
+        // Rebuild with the adjusted config; keys/users are cheap here.
+        let keys = {
+            let _env = crate::keys::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("COOKIE_KEYS");
+            load_key_material(dir.path()).unwrap()
+        };
+        let users = load_users(&dir.path().join("users.json"), PASSWORD).unwrap();
+        Arc::new(
+            OidcRuntime::new(
+                config,
+                keys,
+                users,
+                base.client.clone(),
+                StateDb::in_memory().unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    async fn get_from(
+        state: &AppState,
+        peer: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut req = Request::builder().uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req
+            .extension(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        crate::http::app(state.clone()).oneshot(req).await.unwrap()
+    }
+
+    fn hsts_of(res: &Response) -> Option<String> {
+        res.headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn hsts_only_in_production_with_an_https_issuer() {
+        let prod_https = state_for_hsts("https://idp.example.com", false, "", None);
+        let res = get_from(&prod_https, "203.0.113.9:4000", "/healthz", &[]).await;
+        assert_eq!(hsts_of(&res).as_deref(), Some("max-age=31536000"));
+        let res = get_from(
+            &prod_https,
+            "203.0.113.9:4000",
+            "/.well-known/openid-configuration",
+            &[],
+        )
+        .await;
+        assert_eq!(
+            hsts_of(&res).as_deref(),
+            Some("max-age=31536000"),
+            "JSON too"
+        );
+
+        let prod_http = state_for_hsts("http://idp.example.com", false, "203.0.113.9", None);
+        let res = get_from(
+            &prod_http,
+            "203.0.113.9:4000",
+            "/healthz",
+            &[("x-forwarded-proto", "https")],
+        )
+        .await;
+        assert_eq!(hsts_of(&res), None, "a forwarded https never turns HSTS on");
+
+        let dev_https = state_for_hsts("https://idp.example.com", true, "", None);
+        let res = get_from(&dev_https, "203.0.113.9:4000", "/healthz", &[]).await;
+        assert_eq!(hsts_of(&res), None, "off in dev");
+    }
+
+    #[tokio::test]
+    async fn hsts_max_age_is_configurable_and_zero_disables_it() {
+        let custom = state_for_hsts("https://idp.example.com", false, "", Some(600));
+        let res = get_from(&custom, "203.0.113.9:4000", "/healthz", &[]).await;
+        assert_eq!(hsts_of(&res).as_deref(), Some("max-age=600"));
+        let off = state_for_hsts("https://idp.example.com", false, "", Some(0));
+        let res = get_from(&off, "203.0.113.9:4000", "/healthz", &[]).await;
+        assert_eq!(hsts_of(&res), None);
+    }
+
+    #[tokio::test]
+    async fn forwarded_proto_and_host_never_change_discovery_or_cookies() {
+        for proxies in ["", "203.0.113.9", "172.30.84.2"] {
+            let state = state_for_hsts("https://idp.example.com", false, proxies, None);
+            let res = get_from(
+                &state,
+                "203.0.113.9:4000",
+                "/.well-known/openid-configuration",
+                &[
+                    ("x-forwarded-proto", "http"),
+                    ("x-forwarded-host", "evil.example"),
+                    ("x-forwarded-for", "127.0.0.1"),
+                ],
+            )
+            .await;
+            let doc = body_json(res).await;
+            assert_eq!(doc["issuer"], "https://idp.example.com", "{proxies}");
+            assert_eq!(doc["token_endpoint"], "https://idp.example.com/token");
+            assert!(!doc.to_string().contains("evil.example"));
+            // Login page: CSRF cookie Secure follows ISSUER, not XFP.
+            let res = get_from(
+                &state,
+                "203.0.113.9:4000",
+                "/setup",
+                &[("x-forwarded-proto", "http")],
+            )
+            .await;
+            for c in set_cookies(&res) {
+                assert!(!c.to_ascii_lowercase().contains("secure=false"));
+            }
+        }
+    }
+
     // #59: a login lockout survives a restart.
     #[tokio::test]
     async fn throttle_lockout_survives_a_restart() {
@@ -1277,6 +1417,7 @@ mod parity_tests {
                 Default::default()
             },
             setup_trust_gateway,
+            hsts_max_age: None,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),

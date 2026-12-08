@@ -21,14 +21,15 @@ close yourself.
 2. **A TLS terminator sits in front of the IdP.** Keystone itself speaks
    HTTP. Terminate TLS at a reverse proxy (Caddy, nginx, or another ACME
    client) with a certificate the browsers trust. The IdP does not manage
-   certificates and does not send `Strict-Transport-Security`.
+   certificates. It sends `Strict-Transport-Security` itself in production
+   when `ISSUER` is `https:` (see [HSTS](#hsts-and-secure-cookies)).
 
 3. **The IdP must not be reachable except through that proxy.** See
    [Proxy trust](#proxy-trust). Forwarded headers are believed only from the
    peers in `KEYSTONE_TRUSTED_PROXIES`.
 
 4. **Session and CSRF cookies become `Secure` when `ISSUER` starts with
-   `https:`.** The IdP does not read `X-Forwarded-Proto`, `X-Forwarded-Host`,
+   `https:`.** The IdP never uses `X-Forwarded-Proto`, `X-Forwarded-Host`,
    or the standardized `Forwarded` header to decide the cookie flag. If
    `ISSUER` is HTTPS, cookies get `Secure`; if it is HTTP, they do not. The
    demo app does the same from its public `REDIRECT_URI`.
@@ -89,10 +90,11 @@ proxy overwrites any client-supplied value. Obtain and renew certificates
 with Certbot or another ACME client. Send HSTS from nginx, for example
 `add_header Strict-Transport-Security "max-age=31536000" always;`.
 
-Keystone does not read `X-Forwarded-Proto` or `X-Forwarded-Host`.
-Configuring the proxy to pass them is fine and is Caddy's default, but they
-have no effect on cookie flags or discovery URLs. Those come from `ISSUER`,
-which is pinned in config. Handling them in the IdP is tracked in #85.
+Keystone reads `X-Forwarded-Proto` and `X-Forwarded-Host` only when the TCP
+peer is an allowlisted proxy, and only for diagnostics (debug log). They
+have no effect on cookie flags, HSTS, or discovery and token URLs. Those
+come from `ISSUER`, which is pinned in config. See
+[Forwarded proto and host](#forwarded-proto-and-host).
 
 ## Ports
 
@@ -161,8 +163,23 @@ like this:
    `unknown`, not UTF-8), or every entry is a trusted proxy, or the header is
    missing, it is the TCP peer. A bad header never widens trust.
 
-The IdP does **not** honor `X-Forwarded-Proto`, `X-Forwarded-Host`, or
-`Forwarded` (see #85). First-run `/setup` never uses any of this; see below.
+First-run `/setup` never uses any of this; see below.
+
+### Forwarded proto and host
+
+`X-Forwarded-Proto` and `X-Forwarded-Host` follow the same peer rule as
+`X-Forwarded-For`: they are read only when the TCP peer is in
+`KEYSTONE_TRUSTED_PROXIES`. From any other peer they are ignored, however
+well formed. A value is also ignored when it is malformed, not UTF-8, or
+when several entries disagree (`https, http`). `X-Forwarded-Host` must be a
+plain `host[:port]`. The standardized `Forwarded` header is not read.
+
+What the IdP does with them is deliberately nothing that affects security
+decisions: it writes them to the debug log. Discovery, token, and redirect
+URLs, cookie `Secure` flags, and HSTS all come from `ISSUER`. So a proxy
+that passes a client-supplied `X-Forwarded-Proto` through unchanged cannot
+downgrade cookies, switch HSTS on or off, or change the URLs clients see.
+Set `ISSUER` to the public HTTPS origin instead.
 
 ### Setting the allowlist
 
@@ -231,11 +248,20 @@ So, in order:
 
 ## HSTS and Secure cookies
 
-- **HSTS:** the IdP does not send `Strict-Transport-Security`. The shipped
-  `Caddyfile` does not either. For a real domain, set HSTS on the TLS
-  terminator, as in the Caddy and nginx examples above. Start with
-  `max-age=31536000`. Add `includeSubDomains` only if you mean every
-  subdomain of that name to be HTTPS-only.
+- **HSTS:** the IdP sends `Strict-Transport-Security: max-age=31536000` on
+  every response in production when `ISSUER` is an `https:` URL. It is off
+  in development (`KEYSTONE_DEV=1` or `true`) and when `ISSUER` is `http:`.
+  Forwarded headers never change this. Change the max-age with
+  `KEYSTONE_HSTS_MAX_AGE` (whole seconds); `KEYSTONE_HSTS_MAX_AGE=0` turns
+  it off. Any other value refuses to boot.
+- **HSTS and the proxy:** the shipped `Caddyfile` does not send HSTS, so the
+  TLS overlay gets exactly one HSTS header, from the IdP. If your proxy
+  also adds `Strict-Transport-Security` (as in the Caddy and nginx examples
+  above), send it from only one place: either drop it at the proxy, or set
+  `KEYSTONE_HSTS_MAX_AGE=0` on the IdP. Two headers with different max-ages
+  or directives are confusing, and browsers may not pick the one you
+  expect. The IdP does not send `includeSubDomains` or `preload`; add those
+  at the proxy only if you mean every subdomain to be HTTPS-only.
 - **Secure cookies:** automatic once `ISSUER` is an `https:` URL (IdP
   session, CSRF, and interaction-binding cookies). The demo app follows the
   scheme of `REDIRECT_URI`.
@@ -326,9 +352,6 @@ Complete first-run setup before opening port 443; see
 - **An independent security audit or an OIDC conformance certification.**
   Neither exists for Keystone today. See [Security posture](../README.md#security-posture)
   in the README.
-- **HSTS from the IdP, or `X-Forwarded-Proto` / `X-Forwarded-Host`
-  handling.** Send HSTS from the proxy (above); the IdP's scheme and host
-  come from `ISSUER`. In-IdP handling is tracked in #85.
 - **The localhost TLS overlay as a production path.** Internal CA and
   loopback binds are for a local lab only, even though the overlay already
   forces production mode and an HTTPS back channel.

@@ -4,6 +4,15 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### HSTS from the IdP; forwarded proto/host read only from trusted proxies (#85)
+
+- In production, when `ISSUER` is `https:`, the IdP sends
+  `Strict-Transport-Security: max-age=31536000` on every response.
+  `KEYSTONE_HSTS_MAX_AGE` changes the max-age; `0` disables it. Off in dev.
+- `X-Forwarded-Proto` and `X-Forwarded-Host` are read only when the TCP peer
+  is in `KEYSTONE_TRUSTED_PROXIES`, and only for the debug log. URLs, cookie
+  `Secure` flags and HSTS still follow `ISSUER`.
+
 ### Demo app uses `client_secret_basic` on the public-issuer discovery path (#89)
 
 - `scripts/demo-e2e.sh` against a local IdP no longer needs
