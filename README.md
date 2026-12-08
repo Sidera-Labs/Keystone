@@ -212,6 +212,30 @@ npm start
 With no users yet the IdP opens first-run setup (the setup code is printed to
 its log); create the first admin, then sign in. Same URLs as above.
 
+## Demo-app end-to-end
+
+`scripts/demo-e2e.sh` signs in through the real demo app (authorization code,
+PKCE, SSO, then RP-initiated logout). It talks to an already-running IdP and
+demo app; it does not start them.
+
+Required env (the script refuses to run without a real password):
+
+- `KEYSTONE_DEMO_PASSWORD` — the user it signs in as (default username
+  `alice`, override with `KEYSTONE_USERNAME`)
+- `DEMO_CLIENT_SECRET` or `CLIENT_SECRET` — already required to start the
+  demo app; the script does not need a separate copy if the app is up
+
+Optional, with defaults: `ISSUER` (`http://localhost:3000`), `DEMO_URL`
+(`http://localhost:8080`), `EXPECT_SUB` (`usr_alice`). `IDP_INTERNAL_URL` is
+not required for this local loopback path.
+
+```bash
+export KEYSTONE_DEMO_PASSWORD='your-lab-password'
+export DEMO_CLIENT_SECRET='your-lab-secret'   # already set if the app is running
+# terminal 1: the IdP; terminal 2: cd demo-app && npm start
+bash scripts/demo-e2e.sh
+```
+
 ## OIDC curl walkthrough
 
 With the IdP running, either run the helper (password from env, never a shipped default):

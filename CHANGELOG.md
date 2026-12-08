@@ -4,6 +4,12 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Demo app uses `client_secret_basic` on the public-issuer discovery path (#89)
+
+- `scripts/demo-e2e.sh` against a local IdP no longer needs
+  `IDP_INTERNAL_URL`. The demo app was sending `client_secret_post` when
+  that variable was unset, and the IdP only accepts `client_secret_basic`.
+
 ### `KEYSTONE_TRUSTED_PROXIES` refuses prefixes broader than /8 (IPv4) or /32 (IPv6) (#90)
 
 - A `/1` split such as `0.0.0.0/1,128.0.0.0/1` (or the IPv6 and

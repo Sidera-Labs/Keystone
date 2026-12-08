@@ -4,6 +4,9 @@
 #   sign in → claims shown → SSO on a second sign-in → RP-initiated logout
 #   with confirmation → claims gone → IdP session gone.
 # Requires curl only. Password comes from env — never a shipped placeholder.
+# Needs a running IdP and demo app. Required: KEYSTONE_DEMO_PASSWORD.
+# Optional with defaults: ISSUER, DEMO_URL, KEYSTONE_USERNAME, EXPECT_SUB.
+# IDP_INTERNAL_URL is not required on this local loopback path (#89).
 set -euo pipefail
 
 ISSUER="${ISSUER:-http://localhost:3000}"

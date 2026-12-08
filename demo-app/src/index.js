@@ -88,7 +88,18 @@ async function getConfig() {
     if (allowInsecureHttpIssuer(issuer)) {
       opts.execute = [client.allowInsecureRequests];
     }
-    config = await client.discovery(issuer, clientId, clientSecret, undefined, opts);
+    // Fourth argument is the client authenticator. Leaving it undefined
+    // makes openid-client default to client_secret_post whenever a
+    // client_secret is in the metadata, even though discovery advertises
+    // only client_secret_basic (#89). The IdP's /token then answers
+    // invalid_client / "client_secret_basic required".
+    config = await client.discovery(
+      issuer,
+      clientId,
+      clientSecret,
+      client.ClientSecretBasic(clientSecret),
+      opts,
+    );
     return config;
   }
 
