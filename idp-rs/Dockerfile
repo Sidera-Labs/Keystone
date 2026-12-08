@@ -1,5 +1,5 @@
 # Rust IdP image: the compose default `idp` service.
-FROM rust:1.98-bookworm AS build
+FROM rust:1.100-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY keystone-idp ./keystone-idp
