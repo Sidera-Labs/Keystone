@@ -8,6 +8,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::pkce;
 use super::state::{expires_in, random_token, AccessTokenRecord, AppState, TTL_ACCESS};
 
 #[derive(Debug, Deserialize)]
@@ -15,6 +16,7 @@ pub struct TokenForm {
     pub grant_type: String,
     pub code: Option<String>,
     pub redirect_uri: Option<String>,
+    pub code_verifier: Option<String>,
 }
 
 pub async fn token(
@@ -75,6 +77,20 @@ pub async fn token(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "code/client/redirect mismatch",
+        );
+    }
+    // PKCE (RFC 7636, S256). The code was taken (burned) above, so a missing,
+    // malformed or wrong verifier uses it up: a retry with the right verifier
+    // fails too.
+    let verified = form
+        .code_verifier
+        .as_deref()
+        .is_some_and(|v| pkce::verifier_matches(v, &auth_code.code_challenge));
+    if !verified {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "code_verifier missing or does not match the code_challenge",
         );
     }
 

@@ -56,9 +56,14 @@ AUTHORIZATION_ENDPOINT="$(printf '%s' "$DISCOVERY" | python3 -c 'import json,sys
 TOKEN_ENDPOINT="$(printf '%s' "$DISCOVERY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token_endpoint"])')"
 USERINFO_ENDPOINT="$(printf '%s' "$DISCOVERY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["userinfo_endpoint"])')"
 
-AUTH_URL="$(python3 - "$AUTHORIZATION_ENDPOINT" "$CLIENT_ID" "$REDIRECT_URI" << 'PY'
+# PKCE (RFC 7636, S256) is mandatory: a fresh random verifier per run; only its
+# SHA-256 challenge goes in the authorization URL.
+CODE_VERIFIER="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+CODE_CHALLENGE="$(printf '%s' "$CODE_VERIFIER" | python3 -c 'import base64,hashlib,sys; print(base64.urlsafe_b64encode(hashlib.sha256(sys.stdin.buffer.read()).digest()).rstrip(b"=").decode())')"
+
+AUTH_URL="$(CODE_CHALLENGE="$CODE_CHALLENGE" python3 - "$AUTHORIZATION_ENDPOINT" "$CLIENT_ID" "$REDIRECT_URI" << 'PY'
 from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
-import sys
+import os, sys
 endpoint, client_id, redirect_uri = sys.argv[1:4]
 parts = urlparse(endpoint)
 query = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -68,6 +73,8 @@ query.update({
     "response_type": "code",
     "scope": "openid profile email",
     "state": "walkthrough",
+    "code_challenge": os.environ["CODE_CHALLENGE"],
+    "code_challenge_method": "S256",
 })
 print(urlunparse(parts._replace(query=urlencode(query))))
 PY
@@ -154,6 +161,7 @@ TOKENS="$(curl -sS -H "Authorization: Basic ${BASIC}" \
   --data-urlencode 'grant_type=authorization_code' \
   --data-urlencode "code=$CODE" \
   --data-urlencode "redirect_uri=$REDIRECT_URI" \
+  --data-urlencode "code_verifier=$CODE_VERIFIER" \
   "$TOKEN_ENDPOINT")"
 printf '%s\n' "$TOKENS" | python_json
 

@@ -81,6 +81,9 @@ pub struct Interaction {
     pub scope: String,
     pub state: Option<String>,
     pub nonce: Option<String>,
+    /// PKCE S256 challenge from `/auth`; the code minted for this request is bound to it.
+    #[serde(default)]
+    pub code_challenge: String,
     /// Random value also set as a cookie on the browser that started `/auth`.
     /// Knowing the uid alone is not enough to finish someone else's sign-in.
     pub binding: String,
@@ -96,6 +99,10 @@ pub struct AuthCode {
     pub account_id: String,
     pub scope: String,
     pub nonce: Option<String>,
+    /// PKCE S256 challenge copied from the interaction. Empty (a code stored
+    /// before PKCE was enforced) never verifies.
+    #[serde(default)]
+    pub code_challenge: String,
     /// IdP session the code was issued under; logout revokes by it.
     pub session_id: String,
     /// Epoch milliseconds.

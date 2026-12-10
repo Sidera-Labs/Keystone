@@ -4,6 +4,7 @@
 mod discovery;
 mod interaction;
 mod logout;
+mod pkce;
 mod routes;
 mod session;
 mod setup;
@@ -34,7 +35,8 @@ mod parity_tests {
     use tower::ServiceExt;
 
     const PASSWORD: &str = "correct-horse-lab-only";
-    const AUTH: &str = "/auth?client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid%20profile%20email&state=walkthrough";
+    const AUTH: &str = "/auth?client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid%20profile%20email&state=walkthrough&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
     fn test_state() -> AppState {
         let dir = tempfile::tempdir().unwrap();
@@ -250,7 +252,7 @@ mod parity_tests {
                     .header(header::AUTHORIZATION, format!("Basic {bad}"))
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback"
+                        "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
                     )))
                     .unwrap(),
             )
@@ -270,7 +272,7 @@ mod parity_tests {
                     .header(header::AUTHORIZATION, format!("Basic {basic}"))
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback"
+                        "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
                     )))
                     .unwrap(),
             )
@@ -321,7 +323,7 @@ mod parity_tests {
         let state = test_state();
         let mut browser = Browser::new(&state);
         let uid = browser
-            .start("/auth?client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid&state=a%20b%26c")
+            .start("/auth?client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid&state=a%20b%26c&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
             .await;
         let csrf = browser.login_page(&uid).await;
 
@@ -697,7 +699,7 @@ mod parity_tests {
                 .header(header::AUTHORIZATION, basic("ci-test-client-secret"))
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
             let body = format!(
-                "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback"
+                "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
             );
             let res = self.send(req, Body::from(body)).await;
             assert_eq!(res.status(), StatusCode::OK);
@@ -1361,7 +1363,7 @@ mod parity_tests {
             .header(header::AUTHORIZATION, basic("ci-test-client-secret"))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
         let body = format!(
-            "grant_type=authorization_code&code={}&redirect_uri=http://localhost:8080/callback",
+            "grant_type=authorization_code&code={}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}",
             code_from(&second)
         );
         let res = browser.send(req, Body::from(body)).await;
@@ -1388,8 +1390,199 @@ mod parity_tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    // ---- #6/#7: first-run setup ----
+    // ---- H1: PKCE (S256) is mandatory ----
 
+    // RFC 7636 Appendix B pair, and a second pair for "bound to the challenge".
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const OTHER_VERIFIER: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const OTHER_CHALLENGE: &str = "QS3EbMnjyybyn3wUFcVWNJr2KQTF0VsKLYz9xc-iKzQ";
+    const AUTH_BASE: &str = "/auth?client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid%20profile%20email&state=walkthrough";
+
+    impl Browser {
+        /// Redeem a code at /token with an optional code_verifier.
+        async fn redeem(&mut self, code: &str, verifier: Option<&str>) -> (StatusCode, Value) {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/token")
+                .header(header::AUTHORIZATION, basic("ci-test-client-secret"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            let mut body = format!(
+                "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback"
+            );
+            if let Some(v) = verifier {
+                body.push_str(&format!("&code_verifier={v}"));
+            }
+            let res = self.send(req, Body::from(body)).await;
+            let status = res.status();
+            (status, body_json(res).await)
+        }
+
+        /// Sign in (or SSO) with the given /auth URL and return the callback URL.
+        async fn code_for(&mut self, auth: &str) -> String {
+            let res = self.get(auth).await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            let to = location(&res);
+            if let Some(uid) = to.strip_prefix("/interaction/") {
+                let csrf = self.login_page(uid).await;
+                return location(&self.submit(uid, &csrf, "alice", PASSWORD).await);
+            }
+            to
+        }
+    }
+
+    fn assert_invalid_request_redirect(res: &Response) {
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let to = location(res);
+        assert!(
+            to.starts_with(
+                "http://localhost:8080/callback?error=invalid_request&error_description="
+            ),
+            "{to}"
+        );
+        assert!(to.ends_with("&state=walkthrough"), "{to}");
+        assert!(!to.contains("code="), "{to}");
+    }
+
+    #[tokio::test]
+    async fn auth_rejects_a_missing_challenge_method_or_bad_challenge() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let c = CHALLENGE;
+        let bad_challenges = [
+            "".to_string(),
+            c[..42].to_string(),
+            format!("{c}A"),
+            format!("{c}="),
+            c.replace('-', "+"),
+            c.replace('-', "!"),
+        ];
+        let mut urls = vec![
+            // No challenge at all, with and without a method.
+            AUTH_BASE.to_string(),
+            format!("{AUTH_BASE}&code_challenge_method=S256"),
+            // No method: never defaults to plain.
+            format!("{AUTH_BASE}&code_challenge={c}"),
+            // plain, other methods, wrong case, empty.
+            format!("{AUTH_BASE}&code_challenge={c}&code_challenge_method=plain"),
+            format!("{AUTH_BASE}&code_challenge={c}&code_challenge_method=S512"),
+            format!("{AUTH_BASE}&code_challenge={c}&code_challenge_method=s256"),
+            format!("{AUTH_BASE}&code_challenge={c}&code_challenge_method="),
+        ];
+        for bad in &bad_challenges {
+            urls.push(format!(
+                "{AUTH_BASE}&code_challenge={bad}&code_challenge_method=S256"
+            ));
+        }
+        for url in &urls {
+            let res = browser.get(url).await;
+            assert_invalid_request_redirect(&res);
+            assert!(set_cookies(&res).is_empty(), "no sign-in is started: {url}");
+        }
+        // The same checks apply once the browser is signed in (the SSO path
+        // would otherwise mint a code at once), and with prompt=none.
+        let first = browser.code_for(AUTH).await;
+        assert!(first.contains("code="));
+        for url in &urls {
+            assert_invalid_request_redirect(&browser.get(url).await);
+        }
+        let res = browser.get(&format!("{AUTH_BASE}&prompt=none")).await;
+        assert_invalid_request_redirect(&res);
+    }
+
+    #[tokio::test]
+    async fn auth_with_a_bad_client_or_redirect_never_redirects() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        for url in [
+            // Bad redirect_uri (and no challenge): error, never a redirect.
+            "/auth?client_id=keystone-demo&redirect_uri=http://evil.example/cb&response_type=code&state=x",
+            "/auth?client_id=keystone-demo&redirect_uri=http://evil.example/cb&response_type=code&state=x&code_challenge_method=plain",
+            // Bad client (and no challenge).
+            "/auth?client_id=nobody&redirect_uri=http://localhost:8080/callback&response_type=code&state=x",
+        ] {
+            let res = browser.get(url).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{url}");
+            assert!(res.headers().get(header::LOCATION).is_none(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_requires_the_matching_code_verifier() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        browser.sign_in().await;
+        let bad: [(&str, Option<String>); 7] = [
+            ("missing", None),
+            ("empty", Some(String::new())),
+            ("wrong", Some(OTHER_VERIFIER.to_string())),
+            ("too short", Some(VERIFIER[..42].to_string())),
+            ("too long", Some("a".repeat(129))),
+            ("bad characters", Some(format!("{}!", &VERIFIER[..42]))),
+            ("the challenge itself", Some(CHALLENGE.to_string())),
+        ];
+        for (what, verifier) in bad {
+            // SSO: each request mints a fresh code for the same challenge.
+            let code = code_from(&browser.code_for(AUTH).await);
+            let (status, body) = browser.redeem(&code, verifier.as_deref()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}");
+            assert_eq!(body["error"], "invalid_grant", "{what}");
+            assert!(body.get("access_token").is_none(), "{what}");
+        }
+        // And the right one still works on a fresh code.
+        let code = code_from(&browser.code_for(AUTH).await);
+        let (status, body) = browser.redeem(&code, Some(VERIFIER)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["access_token"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_failed_redemption_burns_the_code() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        browser.sign_in().await;
+        for first in [Some(OTHER_VERIFIER), Some("short"), None] {
+            let code = code_from(&browser.code_for(AUTH).await);
+            let (status, body) = browser.redeem(&code, first).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{first:?}");
+            assert_eq!(body["error"], "invalid_grant", "{first:?}");
+            // The correct verifier no longer helps: the code is used up.
+            let (status, body) = browser.redeem(&code, Some(VERIFIER)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{first:?}");
+            assert_eq!(body["error"], "invalid_grant", "{first:?}");
+            assert!(body.get("access_token").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_code_is_bound_to_the_challenge_from_auth() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let url =
+            format!("{AUTH_BASE}&code_challenge={OTHER_CHALLENGE}&code_challenge_method=S256");
+        // Verifier for a different challenge: refused.
+        let code = code_from(&browser.code_for(&url).await);
+        let (status, body) = browser.redeem(&code, Some(VERIFIER)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_grant");
+        // Its own verifier: accepted.
+        let code = code_from(&browser.code_for(&url).await);
+        let (status, body) = browser.redeem(&code, Some(OTHER_VERIFIER)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["id_token"].is_string());
+    }
+
+    #[tokio::test]
+    async fn discovery_advertises_s256_only() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let res = browser.get("/.well-known/openid-configuration").await;
+        assert_eq!(
+            body_json(res).await["code_challenge_methods_supported"],
+            serde_json::json!(["S256"])
+        );
+    }
+
+    // ---- #6/#7: first-run setup ----
     /// A runtime with no users.json at all.
     fn unconfigured_state() -> AppState {
         unconfigured_state_with(false, false)

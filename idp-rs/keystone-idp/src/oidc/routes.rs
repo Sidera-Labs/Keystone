@@ -14,6 +14,7 @@ use super::interaction::{
     binding_cookie, get_interaction, post_login, redirect_with_code, with_query,
 };
 use super::logout::{end_session_confirm, end_session_get, end_session_post, end_session_success};
+use super::pkce;
 use super::session::current_session;
 use super::setup::{get_setup, post_setup, root};
 use super::state::{expires_in, random_token, AppState, Interaction, TTL_INTERACTION};
@@ -48,6 +49,8 @@ pub struct AuthQuery {
     pub state: Option<String>,
     pub nonce: Option<String>,
     pub prompt: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
 }
 
 async fn authorize(
@@ -76,6 +79,30 @@ async fn authorize(
         )
             .into_response();
     }
+    // PKCE is mandatory (RFC 7636, S256 only; no default method). The client
+    // and redirect_uri are valid by now, so errors go back to the client.
+    let pkce_error = match (
+        q.code_challenge.as_deref(),
+        q.code_challenge_method.as_deref(),
+    ) {
+        (None, _) => Some("code_challenge required (PKCE with S256 is mandatory)"),
+        (Some(_), None) => Some("code_challenge_method required (S256)"),
+        (Some(_), Some(m)) if m != "S256" => Some("code_challenge_method must be S256"),
+        (Some(c), Some(_)) if !pkce::valid_challenge(c) => {
+            Some("code_challenge must be 43 base64url characters")
+        }
+        _ => None,
+    };
+    if let Some(description) = pkce_error {
+        let mut params = vec![
+            ("error", "invalid_request"),
+            ("error_description", description),
+        ];
+        if let Some(s) = &q.state {
+            params.push(("state", s));
+        }
+        return Redirect::to(&with_query(&q.redirect_uri, &params)).into_response();
+    }
     let prompts: Vec<&str> = q
         .prompt
         .as_deref()
@@ -99,6 +126,7 @@ async fn authorize(
         scope: q.scope.unwrap_or_else(|| "openid profile email".into()),
         state: q.state,
         nonce: q.nonce,
+        code_challenge: q.code_challenge.unwrap_or_default(),
         binding,
         expires_at: expires_in(TTL_INTERACTION),
     };

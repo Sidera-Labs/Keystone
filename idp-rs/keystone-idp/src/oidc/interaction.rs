@@ -232,6 +232,7 @@ pub(super) fn redirect_with_code(
         account_id: account_id.to_string(),
         scope: request.scope.clone(),
         nonce: request.nonce.clone(),
+        code_challenge: request.code_challenge.clone(),
         session_id: session_id.to_string(),
         expires_at: expires_in(TTL_CODE),
     });

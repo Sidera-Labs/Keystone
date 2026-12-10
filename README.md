@@ -258,12 +258,26 @@ Note `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, and `jwks_
 
 ### 2. Authorization request
 
+PKCE with `S256` is mandatory on every authorization-code flow (RFC 7636). Make a
+random `code_verifier` (43-128 characters from `A-Z a-z 0-9 - . _ ~`) and send
+its `code_challenge`, the unpadded base64url SHA-256 of the verifier (43
+characters).
+
 ```bash
+CODE_VERIFIER=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
+CODE_CHALLENGE=$(printf '%s' "$CODE_VERIFIER" | python3 -c 'import base64,hashlib,sys; print(base64.urlsafe_b64encode(hashlib.sha256(sys.stdin.buffer.read()).digest()).rstrip(b"=").decode())')
 curl -sS -c cookies.txt -b cookies.txt -D - -o /dev/null \
-  'http://127.0.0.1:3000/auth?client_id=keystone-demo&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&response_type=code&scope=openid%20profile%20email&state=walkthrough'
+  "http://127.0.0.1:3000/auth?client_id=keystone-demo&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&response_type=code&scope=openid%20profile%20email&state=walkthrough&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256"
 ```
 
-Follow the `Location` to `/interaction/<uid>` (the login page). Confidential demo client does not require PKCE; the demo app still uses PKCE.
+A request without `code_challenge`, without `code_challenge_method`, with
+`plain` or any method other than `S256`, or with a malformed challenge is
+redirected to the registered `redirect_uri` with `error=invalid_request` and an
+`error_description` (and your `state`). A bad `client_id` or `redirect_uri` is
+refused with a 400 and never redirected. Discovery lists
+`"code_challenge_methods_supported": ["S256"]`.
+
+Follow the `Location` to `/interaction/<uid>` (the login page).
 
 ### 3. Login
 
@@ -302,8 +316,13 @@ curl -sS -H "Authorization: Basic ${BASIC}" \
   --data-urlencode 'grant_type=authorization_code' \
   --data-urlencode 'code=<authorization-code>' \
   --data-urlencode 'redirect_uri=http://localhost:8080/callback' \
+  --data-urlencode "code_verifier=$CODE_VERIFIER" \
   http://127.0.0.1:3000/token
 ```
+
+`code_verifier` is required. A missing, malformed or wrong verifier gets `400
+invalid_grant`, and the code is used up by that attempt: retrying the same code
+with the right verifier fails too. Start a new sign-in for a new code.
 
 The JSON includes `id_token` and `access_token`. The IdP signs the ID token with the runtime JWKS key.
 

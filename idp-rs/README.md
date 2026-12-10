@@ -10,7 +10,7 @@ The Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15):
 | `security` | Password / client-secret denylists (JS parity) |
 | `keys` | Signing JWKS + cookie keys under `DATA_DIR` |
 | `users` | `users.json` load + bcrypt verify (constant work on unknown users) |
-| `oidc` | Discovery, auth-code flow, token, UserInfo, JWKS, interaction login, IdP session (`ks_session`), `/session/end`, `/token/revocation` |
+| `oidc` | Discovery, auth-code flow (S256 PKCE required), token, UserInfo, JWKS, interaction login, IdP session (`ks_session`), `/session/end`, `/token/revocation` |
 | `csrf` / `cookies` | Double-submit CSRF (`ks_csrf`) and cookie helpers |
 | `oidc::store` | Interactions, codes, tokens and sessions in SQLite at `DATA_DIR/keystone.db` (0600, WAL; JS `adapter.js`) |
 | `throttle` | Failed-login lockout per IP and per username (JS `throttle.js`); counters in `keystone.db`, so a lockout survives a restart |
@@ -63,7 +63,7 @@ The `e2e` job starts the IdP on `localhost:3000` and the unmodified demo app on 
 
 | Script | Covers |
 |--------|--------|
-| `scripts/oidc-walkthrough.sh` | discovery → `/auth` → CSRF-protected login → code → token → UserInfo |
+| `scripts/oidc-walkthrough.sh` | discovery → `/auth` (S256 PKCE) → CSRF-protected login → code → token (with `code_verifier`) → UserInfo |
 | `scripts/demo-e2e.sh` | openid-client with PKCE: sign in, SSO on a second sign-in, logout with confirmation, IdP session gone |
 | `scripts/check-first-run.sh` | no users → setup code in the log → `/setup` creates the admin → they sign in |
 | `scripts/check-persistence.sh` | a signed-in session survives an IdP restart (own IdP on port 3100; `IDP_BIN` is the binary) |

@@ -85,7 +85,7 @@ scrape_csrf() {
 # Starts an interaction and loads its login form: sets UID_VALUE and CSRF.
 open_login_form() {
   local auth_url
-  auth_url="${ISSUER}/auth?client_id=${CLIENT_ID}&redirect_uri=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$REDIRECT_URI")&response_type=code&scope=openid%20profile%20email&state=throttle"
+  auth_url="${ISSUER}/auth?client_id=${CLIENT_ID}&redirect_uri=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$REDIRECT_URI")&response_type=code&scope=openid%20profile%20email&state=throttle&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
   curl -sS -c "$JAR" -b "$JAR" -D "$HDRS" -o /dev/null --max-redirs 0 "$auth_url" || true
   UID_VALUE="$(python3 - "$HDRS" <<'PY'
 from pathlib import Path

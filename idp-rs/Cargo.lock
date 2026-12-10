@@ -497,6 +497,7 @@ dependencies = [
  "bcrypt",
  "http-body-util",
  "josekit",
+ "openssl",
  "rand",
  "rpassword",
  "rusqlite",

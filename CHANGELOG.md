@@ -4,6 +4,28 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### PKCE with S256 is required on every code flow (H1)
+
+- `/auth` now requires `code_challenge` (43 base64url characters) and
+  `code_challenge_method=S256`. A missing challenge, a missing method (it never
+  defaults to `plain`), `plain`, any other method or a malformed challenge is
+  redirected to the registered `redirect_uri` with `error=invalid_request`, an
+  `error_description` and the client's `state`. A bad `client_id` or
+  `redirect_uri` still gets a 400 and is never redirected. This applies to the
+  SSO and `prompt=none` paths too.
+- `/token` requires `code_verifier` (43-128 unreserved characters) and compares
+  BASE64URL(SHA-256(verifier)) with the challenge stored at `/auth` in constant
+  time. A missing, malformed or wrong verifier returns 400 `invalid_grant`, and
+  the code is used up by that attempt, so retrying it with the right verifier also
+  fails.
+- Discovery advertises `code_challenge_methods_supported: ["S256"]`.
+- SHA-256 comes from `openssl` (already in the tree through `josekit`), now a
+  direct dependency. `scripts/oidc-walkthrough.sh`, `check-persistence.sh` and
+  `check-throttle.sh` send S256 challenges; the demo app already did.
+- **Breaking change:** clients that do not send S256 PKCE now get
+  `error=invalid_request` from `/auth` and must start sending it. Codes and
+  sign-ins started before the upgrade cannot be redeemed (no stored challenge).
+
 ### rand 0.10 (#82)
 
 - Upgraded `rand` 0.8.8 → 0.10.4. Secret and token generation now goes

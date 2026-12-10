@@ -80,7 +80,7 @@ stop_idp() {
 
 authorize() {
   curl -sS -c "$JAR" -b "$JAR" -D "$HDRS" -o /dev/null --max-redirs 0 \
-    "${ISSUER}/auth?client_id=${CLIENT_ID}&redirect_uri=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$REDIRECT_URI")&response_type=code&scope=openid%20profile%20email&state=$1" || true
+    "${ISSUER}/auth?client_id=${CLIENT_ID}&redirect_uri=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$REDIRECT_URI")&response_type=code&scope=openid%20profile%20email&state=$1&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256" || true
   python3 - "$HDRS" <<'PY'
 from pathlib import Path
 import sys

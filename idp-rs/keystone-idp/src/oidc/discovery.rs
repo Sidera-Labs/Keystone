@@ -15,6 +15,7 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Json<Value> 
         "revocation_endpoint": format!("{issuer}/token/revocation"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
