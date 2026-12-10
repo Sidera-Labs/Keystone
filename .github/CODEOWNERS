@@ -1,0 +1,9 @@
+# Code owners for Keystone (#107). There are no human handles yet, so every
+# rule names @Sidera-Labs; split them out when reviewers exist.
+
+* @Sidera-Labs
+
+# Security-sensitive areas.
+/idp-rs/keystone-idp/src/ @Sidera-Labs
+/.github/ @Sidera-Labs
+/docker-compose*.yml @Sidera-Labs

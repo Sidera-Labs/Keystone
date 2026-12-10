@@ -4,6 +4,22 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### CI hardening: SHA-pinned actions, least-privilege permissions, CODEOWNERS (#107, part A)
+
+- Every `uses:` in `.github/workflows/test.yml` and `security.yml` is pinned
+  to a full commit SHA, with the version in a trailing comment:
+  `actions/checkout` v7.0.1, `actions/setup-node` v7.2.0, `Swatinem/rust-cache`
+  v2.9.3, `taiki-e/install-action` v2.90.18, and `dtolnay/rust-toolchain` at
+  the `stable` branch head (it publishes no version tags, only a moving
+  `stable` branch). Dependabot's `github-actions` ecosystem stays on, so the
+  pins keep getting updated.
+- `test.yml` gets a top-level `permissions: contents: read`. `security.yml`
+  already had one. No job needs more.
+- New `.github/CODEOWNERS`: `*` is owned by `@Sidera-Labs`, and so are the
+  security-sensitive paths `/idp-rs/keystone-idp/src/`, `/.github/` and
+  `/docker-compose*.yml`. The issue names `idp-rs/src/`, but the Rust sources
+  live in `idp-rs/keystone-idp/src/`.
+
 ### Bounds on unauthenticated `/auth`: rate limit, pending lifetime and cap (#105, part 2)
 
 - **Per-IP rate limit on `/auth`.** Each client IP may send
