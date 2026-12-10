@@ -316,6 +316,11 @@ impl OidcRuntime {
         self.db().take(Kind::Interaction, uid)
     }
 
+    #[cfg(test)]
+    pub fn count_interactions_for_test(&self) -> usize {
+        self.db().count_kind(crate::oidc::store::Kind::Interaction)
+    }
+
     pub fn get_interaction(&self, uid: &str) -> Option<Interaction> {
         self.db().get(Kind::Interaction, uid)
     }

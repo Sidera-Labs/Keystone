@@ -393,6 +393,17 @@ impl StateDb {
         self.throttle_count().unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub fn count_kind(&self, kind: Kind) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM oidc_state WHERE kind = ?1",
+                rusqlite::params![kind.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap() as usize
+    }
+
     /// Tests: make every later write fail, like a full or read-only disk.
     #[cfg(test)]
     pub fn refuse_writes(&self) {

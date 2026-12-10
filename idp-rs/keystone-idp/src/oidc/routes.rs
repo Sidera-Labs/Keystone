@@ -1,14 +1,14 @@
 use axum::{
-    extract::{Query, State},
-    http::{header, StatusCode},
+    extract::State,
+    http::{header, StatusCode, Uri},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
-use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::auth_bounds::{self, AuthParams, BoundsError};
 use super::discovery::{jwks, openid_configuration};
 use super::interaction::{
     binding_cookie, get_interaction, post_login, redirect_with_code, with_query,
@@ -40,45 +40,66 @@ pub fn oidc_router() -> Router<AppState> {
         .route("/setup", get(get_setup).post(post_setup))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AuthQuery {
-    pub client_id: String,
-    pub redirect_uri: String,
-    pub response_type: String,
-    pub scope: Option<String>,
-    pub state: Option<String>,
-    pub nonce: Option<String>,
-    pub prompt: Option<String>,
-    pub code_challenge: Option<String>,
-    pub code_challenge_method: Option<String>,
-}
-
 async fn authorize(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    Query(q): Query<AuthQuery>,
+    uri: Uri,
 ) -> Response {
-    if q.response_type != "code" {
+    // #105: bound the raw query and every parameter before anything else,
+    // so a refused request writes no pending sign-in row and sets no cookie.
+    let q = match auth_bounds::parse_auth_query(uri.query().unwrap_or("")) {
+        Ok(q) => q,
+        Err(boxed) => {
+            let (partial, err) = *boxed;
+            let description = match err {
+                BoundsError::TooLarge(m) | BoundsError::Malformed(m) => m,
+            };
+            return auth_error(
+                &state,
+                &partial,
+                "invalid_request",
+                description,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
+    let response_type = q.response_type.as_deref().unwrap_or("");
+    let client_id = q.client_id.as_deref().unwrap_or("");
+    let redirect_uri = q.redirect_uri.as_deref().unwrap_or("");
+    if response_type != "code" {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"unsupported_response_type"})),
         )
             .into_response();
     }
-    if q.client_id != state.client.client_id {
+    if client_id != state.client.client_id {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"invalid_client"})),
         )
             .into_response();
     }
-    if q.redirect_uri != state.client.redirect_uri {
+    if redirect_uri != state.client.redirect_uri {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"invalid_request","error_description":"redirect_uri mismatch"})),
         )
             .into_response();
     }
+    // #105: only openid, profile and email; duplicates collapsed.
+    let scope = match auth_bounds::normalize_scope(q.scope.as_deref()) {
+        Ok(scope) => scope,
+        Err(()) => {
+            return auth_error(
+                &state,
+                &q,
+                "invalid_scope",
+                "scope must be a subset of: openid profile email",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    };
     // PKCE is mandatory (RFC 7636, S256 only; no default method). The client
     // and redirect_uri are valid by now, so errors go back to the client.
     let pkce_error = match (
@@ -101,7 +122,7 @@ async fn authorize(
         if let Some(s) = &q.state {
             params.push(("state", s));
         }
-        return Redirect::to(&with_query(&q.redirect_uri, &params)).into_response();
+        return Redirect::to(&with_query(redirect_uri, &params)).into_response();
     }
     let prompts: Vec<&str> = q
         .prompt
@@ -121,9 +142,9 @@ async fn authorize(
     let binding = random_token();
     let request = Interaction {
         uid: uid.clone(),
-        client_id: q.client_id,
-        redirect_uri: q.redirect_uri,
-        scope: q.scope.unwrap_or_else(|| "openid profile email".into()),
+        client_id: q.client_id.unwrap_or_default(),
+        redirect_uri: q.redirect_uri.unwrap_or_default(),
+        scope,
         state: q.state,
         nonce: q.nonce,
         code_challenge: q.code_challenge.unwrap_or_default(),
@@ -195,4 +216,26 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
         .to_str()
         .ok()?;
     value.strip_prefix("Bearer ").map(|s| s.to_string())
+}
+
+/// An `/auth` error (#105). When `client_id` and `redirect_uri` both match the
+/// registered client, redirect back with `error` (and `state`, if it passed
+/// its size cap). Otherwise show the error page with `page_status`.
+fn auth_error(
+    state: &AppState,
+    q: &AuthParams,
+    error: &str,
+    description: &str,
+    page_status: StatusCode,
+) -> Response {
+    let client_ok = q.client_id.as_deref() == Some(state.client.client_id.as_str());
+    let redirect_ok = q.redirect_uri.as_deref() == Some(state.client.redirect_uri.as_str());
+    if client_ok && redirect_ok {
+        let mut params = vec![("error", error), ("error_description", description)];
+        if let Some(s) = &q.state {
+            params.push(("state", s));
+        }
+        return Redirect::to(&with_query(&state.client.redirect_uri, &params)).into_response();
+    }
+    super::interaction::html(page_status, crate::views::error_page(description))
 }

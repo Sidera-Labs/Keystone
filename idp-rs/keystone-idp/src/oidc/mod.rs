@@ -1,6 +1,7 @@
 //! OIDC authorization-code core (discovery / auth / token / userinfo / jwks)
 //! plus the interaction login UI, IdP session, RP-initiated logout and revocation.
 
+mod auth_bounds;
 mod discovery;
 mod interaction;
 mod logout;
@@ -2402,5 +2403,187 @@ mod parity_tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_nosniff_once(&res, "login page");
         assert_eq!(header_values(&res, header::CACHE_CONTROL), ["no-store"]);
+    }
+
+    // ---- #105 part 1: /auth size caps and scope allowlist ----
+
+    fn pending_rows(state: &AppState) -> usize {
+        state.count_interactions_for_test()
+    }
+
+    const PKCE_OK: &str =
+        "code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256";
+    const CLIENT_OK: &str =
+        "client_id=keystone-demo&redirect_uri=http://localhost:8080/callback&response_type=code";
+
+    fn auth_url(extra: &str) -> String {
+        format!("/auth?{CLIENT_OK}&{PKCE_OK}&{extra}")
+    }
+
+    async fn refused_page(res: Response) {
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(res.headers().get(header::SET_COOKIE).is_none(), "no cookie");
+        assert!(res.headers().get(header::LOCATION).is_none(), "no redirect");
+        assert!(body_text(res).await.contains("Something went wrong"));
+    }
+
+    fn redirect_error(res: &Response) -> String {
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert!(res.headers().get(header::SET_COOKIE).is_none(), "no cookie");
+        let loc = location(res);
+        assert!(loc.starts_with("http://localhost:8080/callback?"), "{loc}");
+        loc
+    }
+
+    #[tokio::test]
+    async fn auth_refuses_oversized_state_and_nonce() {
+        let state = test_state();
+        for name in ["state", "nonce"] {
+            // 512 bytes: accepted, a pending row is written.
+            let res = get_from(
+                &state,
+                "127.0.0.1:5000",
+                &auth_url(&format!("{name}={}", "a".repeat(512))),
+                &[],
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER, "{name} at 512");
+            assert!(location(&res).starts_with("/interaction/"));
+            // 513 bytes, valid client: redirect invalid_request, no row.
+            let before = pending_rows(&state);
+            let res = get_from(
+                &state,
+                "127.0.0.1:5000",
+                &auth_url(&format!("{name}={}", "a".repeat(513))),
+                &[],
+            )
+            .await;
+            let loc = redirect_error(&res);
+            assert!(loc.contains("error=invalid_request"), "{loc}");
+            assert!(
+                !loc.contains("state="),
+                "oversized state is not echoed: {loc}"
+            );
+            assert_eq!(pending_rows(&state), before, "no row");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_refuses_a_query_over_4kb() {
+        let state = test_state();
+        let before = pending_rows(&state);
+        let mut extra = String::new();
+        for i in 0..12 {
+            extra.push_str(&format!("x{i}={}&", "a".repeat(400)));
+        }
+        let url = auth_url(&extra);
+        assert!(url.len() > 4096);
+        let res = get_from(&state, "127.0.0.1:5000", &url, &[]).await;
+        // The client is valid, but a query over 4 KB is not parsed at all.
+        refused_page(res).await;
+        assert_eq!(pending_rows(&state), before, "no row");
+    }
+
+    #[tokio::test]
+    async fn auth_refuses_other_oversized_parameters() {
+        let state = test_state();
+        let before = pending_rows(&state);
+        // Oversized client_id or redirect_uri: they cannot be trusted, error page.
+        let res = get_from(
+            &state,
+            "127.0.0.1:5000",
+            &format!("/auth?client_id={}&redirect_uri=http://localhost:8080/callback&response_type=code&{PKCE_OK}", "a".repeat(257)),
+            &[],
+        )
+        .await;
+        refused_page(res).await;
+        let res = get_from(
+            &state,
+            "127.0.0.1:5000",
+            &format!(
+                "/auth?client_id=keystone-demo&redirect_uri={}&response_type=code&{PKCE_OK}",
+                "a".repeat(2049)
+            ),
+            &[],
+        )
+        .await;
+        refused_page(res).await;
+        // Oversized prompt or unknown parameter, valid client: redirect.
+        for extra in [
+            format!("prompt={}", "a".repeat(129)),
+            format!("zz={}", "a".repeat(513)),
+        ] {
+            let res = get_from(&state, "127.0.0.1:5000", &auth_url(&extra), &[]).await;
+            let loc = redirect_error(&res);
+            assert!(loc.contains("error=invalid_request"), "{loc}");
+        }
+        // Oversized state with an unknown client: error page.
+        let res = get_from(
+            &state,
+            "127.0.0.1:5000",
+            &format!("/auth?client_id=nope&redirect_uri=http://localhost:8080/callback&response_type=code&state={}", "a".repeat(513)),
+            &[],
+        )
+        .await;
+        refused_page(res).await;
+        assert_eq!(pending_rows(&state), before, "no row");
+    }
+
+    #[tokio::test]
+    async fn auth_refuses_a_duplicate_parameter() {
+        let state = test_state();
+        let before = pending_rows(&state);
+        let res = get_from(&state, "127.0.0.1:5000", &auth_url("state=a&state=b"), &[]).await;
+        let loc = redirect_error(&res);
+        assert!(loc.contains("error=invalid_request"), "{loc}");
+        assert!(loc.contains("state=a"), "first state echoed: {loc}");
+        assert_eq!(pending_rows(&state), before);
+    }
+
+    #[tokio::test]
+    async fn auth_scope_allowlist_and_duplicates() {
+        let state = test_state();
+        // Unknown scope, valid client: invalid_scope redirect, no row.
+        let before = pending_rows(&state);
+        for scope in ["openid%20admin", "offline_access", "OpenID"] {
+            let res = get_from(
+                &state,
+                "127.0.0.1:5000",
+                &auth_url(&format!("scope={scope}&state=s1")),
+                &[],
+            )
+            .await;
+            let loc = redirect_error(&res);
+            assert!(loc.contains("error=invalid_scope"), "{loc}");
+            assert!(loc.contains("state=s1"), "{loc}");
+        }
+        // Unknown scope, unknown client: error page.
+        let res = get_from(
+            &state,
+            "127.0.0.1:5000",
+            &format!("/auth?client_id=nope&redirect_uri=http://localhost:8080/callback&response_type=code&scope=admin&{PKCE_OK}"),
+            &[],
+        )
+        .await;
+        // Existing behavior, unchanged: a bad client is answered before the
+        // scope check, with the JSON invalid_client error.
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(res.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(body_json(res).await["error"], "invalid_client");
+        assert_eq!(pending_rows(&state), before, "no row");
+
+        // Duplicates collapsed and stored once.
+        let mut browser = Browser::new(&state);
+        let uid = browser
+            .start(&auth_url("scope=openid%20email%20openid%20email"))
+            .await;
+        let stored = state.get_interaction(&uid).expect("pending row");
+        assert_eq!(stored.scope, "openid email");
+        // Missing scope keeps the default.
+        let uid = browser.start(&auth_url("state=x")).await;
+        assert_eq!(
+            state.get_interaction(&uid).unwrap().scope,
+            "openid profile email"
+        );
     }
 }

@@ -4,6 +4,34 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Bounds on unauthenticated `/auth`: size caps and a scope allowlist (#105, part 1)
+
+- `/auth` checks the raw query string and every parameter before anything is
+  written. Caps, in decoded bytes unless noted: the whole query string ≤ 4 KB
+  (raw, percent-encoded); `state` and `nonce` ≤ 512 each; `client_id` ≤ 256;
+  `redirect_uri` ≤ 2048; `scope` ≤ 256; `response_type`, `prompt`,
+  `code_challenge` and `code_challenge_method` ≤ 128 each; any unknown
+  parameter (name plus value) ≤ 512. A known parameter sent more than once is
+  refused (RFC 6749 §3.1).
+- Scope allowlist: only `openid`, `profile` and `email` are accepted, and
+  duplicates are collapsed before the scope is stored. A missing or empty
+  `scope` keeps the old default, `openid profile email`.
+- Errors follow OAuth: when `client_id` and `redirect_uri` both match the
+  registered client, the browser is redirected back with
+  `error=invalid_request` (size caps, duplicates) or `error=invalid_scope`,
+  plus `state` if it passed its cap. Otherwise the error page is shown with
+  400. A query string over 4 KB is not parsed at all, so it always gets the
+  error page. Refused requests write no pending sign-in row and set no cookie.
+- The existing errors for a bad `client_id`, a bad `redirect_uri` or an
+  unsupported `response_type` are unchanged (JSON, 400), and are checked
+  before the scope.
+- **Breaking change:** `/auth` requests with a `state` or `nonce` over 512
+  bytes, a query over 4 KB, or a scope outside `openid profile email` (for
+  example `offline_access`) used to be accepted and now get an error.
+- Part 2 of #105 (the per-IP `/auth` rate limit, the 10-minute pending-row
+  lifetime with pruning, and the global cap on pending rows) is not in this
+  change.
+
 ### Production refuses a plain-http ISSUER (#106)
 
 - Outside development (`KEYSTONE_DEV` is not exactly `1` or `true`), the IdP
