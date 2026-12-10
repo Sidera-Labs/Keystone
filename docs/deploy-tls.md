@@ -216,11 +216,25 @@ who can open that port would arrive from the same gateway and could reach
 shipped compose file binds `127.0.0.1:3000` only; keep that bind if you use
 the flag.
 
-`/setup` checks the **TCP peer only**. Forwarded headers never satisfy it,
-even from an allowlisted proxy: `X-Forwarded-For: 127.0.0.1` (or
-`1.2.3.4, 127.0.0.1`) through Caddy still gets `403`. That means `/setup` is
-always `403` behind the TLS overlay or any other proxy. See
-[First run](#first-run-before-the-tls-overlay).
+The **one-time setup code** printed to the IdP log at boot is the real
+control on `/setup`: every `POST /setup` needs it, and wrong codes are
+throttled. The locality check is only a backstop. `/setup` (GET and POST)
+answers `403` unless the TCP peer is this machine **and** nothing suggests a
+proxy (#104):
+
+- the TCP peer is on `KEYSTONE_TRUSTED_PROXIES`, or
+- the request carries `Forwarded`, any `X-Forwarded-*` header, `X-Real-IP` or
+  `Via`.
+
+This does not depend on `KEYSTONE_TRUST_PROXY`. Forwarded headers never make a
+request local, either: `X-Forwarded-For: 127.0.0.1` from elsewhere is still
+`403`. Direct loopback with none of those headers still gets the form, so the
+SSH-tunnel and `keystone-idp user add` paths keep working.
+
+**A same-host proxy that strips forwarding headers cannot be detected.** Its
+requests arrive from loopback with no headers, which looks exactly like a
+direct local request. Finish first-run setup **before** you put any proxy in
+front. See [First run](#first-run-before-the-tls-overlay).
 
 On a host install (no container), leave the flag unset; loopback is enough.
 

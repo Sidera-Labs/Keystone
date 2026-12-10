@@ -43,12 +43,9 @@ if curl -fsS "$ISSUER/healthz" > /dev/null 2>&1; then
 fi
 
 echo "== Boot with no users and no KEYSTONE_DEMO_PASSWORD"
-# TRUST_PROXY is on with loopback as the trusted proxy, so this script also
-# checks that forwarded headers cannot change /setup locality: this process
-# is on loopback, so /setup must still be served even when the allowlisted
-# peer forwards a remote X-Forwarded-For.
+# No proxy configured here, so direct loopback /setup is served. The
+# allowlisted-proxy case is checked on its own instance below (#104).
 env -u KEYSTONE_DEMO_PASSWORD -u KEYSTONE_SETUP_TRUST_GATEWAY \
-  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES=127.0.0.1 \
   ISSUER="$ISSUER" PORT="$PORT" DATA_DIR="$DATA_DIR" USERS_FILE="$DATA_DIR/users.json" \
   "$IDP_BIN" > "$DATA_DIR/idp.log" 2>&1 &
 PID="$!"
@@ -67,11 +64,12 @@ echo "== / leads to setup"
 curl -sS -D "$HDRS" -o /dev/null --max-redirs 0 "$ISSUER/"
 grep -qi '^location: /setup' "$HDRS" || fail "/ did not redirect to /setup"
 
-echo "== Forwarded headers do not change /setup locality on loopback"
+echo "== Forwarded headers on loopback /setup are refused (#104)"
 status="$(curl -sS -o "$BODY" -w '%{http_code}' \
   -H 'X-Forwarded-For: 8.8.8.8' -H 'Forwarded: for=127.0.0.1' "$ISSUER/setup")"
-[[ "$status" == 200 ]] || fail "loopback /setup refused because of forwarded headers ($status)"
-echo "ok: loopback /setup still served"
+[[ "$status" == 403 ]] || fail "loopback /setup with forwarded headers got $status, expected 403"
+echo "ok: loopback /setup with forwarded headers refused"
+
 
 # #84 spoof repro: reach the IdP from this host's non-loopback address, which
 # is a real non-local TCP peer, and claim to be 127.0.0.1.
@@ -109,10 +107,14 @@ for xff in 127.0.0.1 "1.2.3.4, 127.0.0.1" "::1"; do
   status="$(spoof "$PORT2" "$xff")"
   [[ "$status" == 403 ]] || fail "allowlisted peer with X-Forwarded-For: $xff got $status"
 done
+# #104: the loopback peer itself is on the allowlist, so even a request with
+# no forwarding headers at all is refused (Tess: TRUST_PROXY bypass).
+status="$(curl -sS -o "$BODY" -w '%{http_code}' "http://127.0.0.1:${PORT2}/setup")"
+[[ "$status" == 403 ]] || fail "loopback peer on the trusted-proxy allowlist got $status, expected 403"
 kill "$PID2" 2>/dev/null || true
 wait "$PID2" 2>/dev/null || true
 PID2=""
-echo "ok: /setup stays on the TCP peer even for an allowlisted proxy"
+echo "ok: /setup refused for an allowlisted proxy peer, with or without forwarded headers"
 
 echo "== Wrong code is refused"
 curl -sS -c "$JAR" -b "$JAR" -o "$BODY" "$ISSUER/setup"
@@ -128,7 +130,6 @@ echo "ok: 401"
 echo "== Create the first admin"
 CSRF="$(field csrf_token)"
 status="$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' -X POST "$ISSUER/setup" \
-  -H 'X-Forwarded-For: 127.0.0.1' \
   --data-urlencode "csrf_token=$CSRF" --data-urlencode "setup_code=$CODE" \
   --data-urlencode "username=$ADMIN" --data-urlencode "password=$ADMIN_PASSWORD" \
   --data-urlencode "confirm=$ADMIN_PASSWORD")"

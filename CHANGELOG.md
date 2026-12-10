@@ -4,6 +4,21 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### `/setup` refuses proxied requests (#104)
+
+- `/setup` (GET and POST) now answers `403` when the TCP peer is on
+  `KEYSTONE_TRUSTED_PROXIES`, or when the request carries `Forwarded`, any
+  `X-Forwarded-*` header, `X-Real-IP` or `Via`, even if the peer is loopback.
+  A reverse proxy on the same host made every remote request look local.
+  This applies whatever `KEYSTONE_TRUST_PROXY` is set to.
+- Direct loopback with none of those headers still gets the form. The
+  one-time setup code is still required on every POST.
+- `scripts/check-first-run.sh` now expects `403` for loopback `/setup` with
+  forwarded headers, and checks that direct loopback still gets `200`.
+- **Breaking change:** if a local client or proxy sent forwarding headers to
+  `/setup` on loopback, it now gets `403`. Finish setup directly on the host,
+  through an SSH tunnel, or with `keystone-idp user add`.
+
 ### Passwords over 72 bytes are refused (bcrypt truncation, #103)
 
 - bcrypt only uses the first 72 bytes of a password. `/setup`,

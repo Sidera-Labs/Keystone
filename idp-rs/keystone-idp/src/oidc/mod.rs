@@ -1732,10 +1732,11 @@ mod parity_tests {
                     .await;
                 assert_eq!(res.status(), StatusCode::FORBIDDEN, "{xff}");
             }
-            // An IPv4-mapped loopback TCP peer is a genuine local peer.
+            // An IPv4-mapped loopback TCP peer is a genuine local peer, unless
+            // loopback is on the trusted-proxy allowlist (#104).
             let mut mapped = Browser::new(&state);
             mapped.peer = "[::ffff:127.0.0.1]:50000".parse().unwrap();
-            assert_eq!(mapped.get("/setup").await.status(), StatusCode::OK);
+            assert_eq!(mapped.get("/setup").await.status(), StatusCode::FORBIDDEN);
         }
     }
 
@@ -1788,22 +1789,62 @@ mod parity_tests {
 
     #[tokio::test]
     async fn setup_allows_a_genuine_loopback_peer() {
+        // No proxy configured: direct loopback (v4 and v6) is served.
+        let state = unconfigured_state_with(false, false);
+        let mut browser = Browser::new(&state);
+        assert_eq!(browser.get("/setup").await.status(), StatusCode::OK);
+        let mut v6 = Browser::new(&state);
+        v6.peer = "[::1]:50000".parse().unwrap();
+        assert_eq!(v6.get("/setup").await.status(), StatusCode::OK);
+
+        // #104: any forwarding header on a loopback request means a proxy.
+        for (name, value) in [
+            ("x-forwarded-for", "10.0.0.5"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-host", "idp.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-anything", "1"),
+            ("forwarded", "for=127.0.0.1"),
+            ("x-real-ip", "127.0.0.1"),
+            ("via", "1.1 caddy"),
+        ] {
+            let res = browser.get_with_header("/setup", name, value).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{name}: {value}");
+        }
+
+        // #104: loopback that is itself on the trusted-proxy allowlist (the
+        // test allowlist has 127.0.0.1 and ::1), with no headers at all.
+        let proxied = unconfigured_state_with(true, false);
+        let mut browser = Browser::new(&proxied);
+        assert_eq!(browser.get("/setup").await.status(), StatusCode::FORBIDDEN);
+        let mut v6 = Browser::new(&proxied);
+        v6.peer = "[::1]:50000".parse().unwrap();
+        assert_eq!(v6.get("/setup").await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn setup_post_through_a_proxy_is_refused_even_with_the_right_code() {
         for trust_proxy in [false, true] {
             let state = unconfigured_state_with(trust_proxy, false);
+            let code = state.setup_code().unwrap();
             let mut browser = Browser::new(&state);
-            // A remote-looking X-Forwarded-For must not eject a real loopback peer.
             let res = browser
-                .get_with_header("/setup", "x-forwarded-for", "10.0.0.5")
+                .send(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/setup")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header("x-forwarded-proto", "https"),
+                    Body::from(setup_fields("x", &code, "ann", ADMIN_PW, ADMIN_PW)),
+                )
                 .await;
-            assert_eq!(res.status(), StatusCode::OK, "trust_proxy={trust_proxy}");
-
-            let mut v6 = Browser::new(&state);
-            v6.peer = "[::1]:50000".parse().unwrap();
             assert_eq!(
-                v6.get("/setup").await.status(),
-                StatusCode::OK,
-                "ipv6 loopback trust_proxy={trust_proxy}"
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "trust_proxy={trust_proxy}"
             );
+            assert!(!state.is_configured());
+            assert!(state.setup_code().is_some(), "the code is not used up");
         }
     }
 

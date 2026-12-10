@@ -2,8 +2,9 @@
 //! "create the first admin" form instead of refusing to boot.
 //!
 //! Two locks keep a stranger from claiming the IdP first: the request must
-//! come from this machine (the TCP peer address; forwarded headers are
-//! ignored even when `KEYSTONE_TRUST_PROXY` and an allowlist are set), and it must carry the
+//! come from this machine (the TCP peer address; a peer on the trusted-proxy
+//! allowlist, or any forwarding header, is refused (#104), whatever
+//! `KEYSTONE_TRUST_PROXY` is set to), and it must carry the
 //! one-time setup code the IdP printed to its log at boot. Wrong codes count
 //! against the login throttle.
 //! The code is consumed atomically when the admin is written, so two racing
@@ -72,13 +73,33 @@ fn form_response(
     res
 }
 
-/// Common gate: 404 once configured, 403 unless from this machine.
-fn gate(state: &AppState, peer: Peer) -> Result<IpAddr, Box<Response>> {
+/// Header names that show a proxy handled the request: `Forwarded`, any
+/// `X-Forwarded-*`, `X-Real-IP` and `Via` (#104).
+fn shows_proxy(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let n = name.as_str();
+        n.starts_with("x-forwarded-") || matches!(n, "forwarded" | "x-real-ip" | "via")
+    })
+}
+
+/// Common gate: 404 once configured; 403 unless the TCP peer is this machine
+/// and nothing suggests a proxy. A same-host reverse proxy makes every remote
+/// client arrive from loopback, so a peer on the trusted-proxy allowlist, or
+/// any forwarding header, is refused. The one-time setup code is still
+/// required on every POST; this only narrows who can reach the form.
+fn gate(state: &AppState, peer: Peer, headers: &HeaderMap) -> Result<IpAddr, Box<Response>> {
     if state.is_configured() {
         return Err(Box::new(html(StatusCode::NOT_FOUND, error_page(DONE))));
     }
+    let proxied = shows_proxy(headers)
+        || socket_peer_ip(peer).is_some_and(|ip| {
+            state
+                .config
+                .trusted_proxies
+                .contains(crate::proxy::normalize(ip))
+        });
     match socket_peer_ip(peer) {
-        Some(ip) if state.is_local(Some(ip)) => Ok(ip),
+        Some(ip) if !proxied && state.is_local(Some(ip)) => Ok(ip),
         _ => Err(Box::new(html(
             StatusCode::FORBIDDEN,
             setup_not_local_page(NOT_LOCAL),
@@ -95,9 +116,10 @@ pub struct SetupQuery {
 pub async fn get_setup(
     State(state): State<AppState>,
     peer: Peer,
+    headers: HeaderMap,
     Query(q): Query<SetupQuery>,
 ) -> Response {
-    if let Err(res) = gate(&state, peer) {
+    if let Err(res) = gate(&state, peer, &headers) {
         return *res;
     }
     let return_to = safe_return(q.return_to.as_deref());
@@ -121,7 +143,7 @@ pub async fn post_setup(
     headers: HeaderMap,
     Form(form): Form<SetupForm>,
 ) -> Response {
-    let ip = match gate(&state, peer) {
+    let ip = match gate(&state, peer, &headers) {
         Ok(ip) => ip,
         Err(res) => return *res,
     };
