@@ -77,6 +77,10 @@ mod parity_tests {
             trusted_proxies,
             setup_trust_gateway: false,
             hsts_max_age: None,
+            auth_rate_limit: 30,
+            auth_rate_window_secs: 60,
+            interaction_ttl_secs: 600,
+            pending_interactions_max: 10_000,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -1612,6 +1616,10 @@ mod parity_tests {
             },
             setup_trust_gateway,
             hsts_max_age: None,
+            auth_rate_limit: 30,
+            auth_rate_window_secs: 60,
+            interaction_ttl_secs: 600,
+            pending_interactions_max: 10_000,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -2585,5 +2593,234 @@ mod parity_tests {
             state.get_interaction(&uid).unwrap().scope,
             "openid profile email"
         );
+    }
+
+    // ---- #105 part 2: /auth rate limit, pending lifetime, pending cap ----
+
+    fn state_with_auth_limits(rate: u32, pending_max: usize, ttl: u64) -> AppState {
+        state_with_auth_limits_proxied(rate, pending_max, ttl, "")
+    }
+
+    fn state_with_auth_limits_proxied(
+        rate: u32,
+        pending_max: usize,
+        ttl: u64,
+        proxies: &str,
+    ) -> AppState {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let base = state_in_with(
+            dir.path(),
+            StateDb::in_memory().unwrap(),
+            crate::proxy::TrustedProxies::parse(proxies).unwrap(),
+        );
+        let mut config = base.config.clone();
+        config.auth_rate_limit = rate;
+        config.pending_interactions_max = pending_max;
+        config.interaction_ttl_secs = ttl;
+        let keys = {
+            let _env = crate::keys::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("COOKIE_KEYS");
+            load_key_material(dir.path()).unwrap()
+        };
+        let users = load_users(&dir.path().join("users.json"), PASSWORD).unwrap();
+        Arc::new(
+            OidcRuntime::new(
+                config,
+                keys,
+                users,
+                base.client.clone(),
+                StateDb::in_memory().unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn retry_after_of(res: &Response) -> u64 {
+        res.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn uid_of(res: &Response) -> String {
+        location(res)
+            .trim_start_matches("/interaction/")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn auth_is_rate_limited_per_client_ip() {
+        let state = state_with_auth_limits(3, 10_000, 600);
+        for _ in 0..3 {
+            let res = get_from(&state, "203.0.113.1:4000", &auth_url("state=s"), &[]).await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        }
+        let res = get_from(&state, "203.0.113.1:4000", &auth_url("state=s"), &[]).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry = retry_after_of(&res);
+        assert!((1..=60).contains(&retry), "{retry}");
+        assert!(res.headers().get(header::SET_COOKIE).is_none(), "no cookie");
+        assert_eq!(pending_rows(&state), 3, "the refused request wrote no row");
+        // Another IP has its own allowance.
+        let res = get_from(&state, "203.0.113.2:4000", &auth_url("state=s"), &[]).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(pending_rows(&state), 4);
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limit_uses_the_trusted_proxy_client_ip() {
+        let state = state_with_auth_limits_proxied(2, 10_000, 600, "10.0.0.5");
+        // Same proxy peer, two different clients behind it.
+        for (client, expected) in [
+            ("198.51.100.1", StatusCode::SEE_OTHER),
+            ("198.51.100.1", StatusCode::SEE_OTHER),
+            ("198.51.100.1", StatusCode::TOO_MANY_REQUESTS),
+            ("198.51.100.2", StatusCode::SEE_OTHER),
+        ] {
+            let res = get_from(
+                &state,
+                "10.0.0.5:4000",
+                &auth_url("state=s"),
+                &[("x-forwarded-for", client)],
+            )
+            .await;
+            assert_eq!(res.status(), expected, "{client}");
+        }
+        // An untrusted peer cannot pick its key with X-Forwarded-For.
+        for (xff, expected) in [
+            ("192.0.2.1", StatusCode::SEE_OTHER),
+            ("192.0.2.2", StatusCode::SEE_OTHER),
+            ("192.0.2.3", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let res = get_from(
+                &state,
+                "203.0.113.9:4000",
+                &auth_url("state=s"),
+                &[("x-forwarded-for", xff)],
+            )
+            .await;
+            assert_eq!(res.status(), expected, "spoofed {xff}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limit_groups_ipv6_clients_by_slash_64() {
+        // Direct peers: two addresses in one /64 share an allowance.
+        let state = state_with_auth_limits(2, 10_000, 600);
+        for (peer, expected) in [
+            ("[2001:db8:7:1::1]:4000", StatusCode::SEE_OTHER),
+            ("[2001:db8:7:1::2]:4000", StatusCode::SEE_OTHER),
+            ("[2001:db8:7:1:aaaa::3]:4000", StatusCode::TOO_MANY_REQUESTS),
+            ("[2001:db8:7:2::1]:4000", StatusCode::SEE_OTHER),
+        ] {
+            let res = get_from(&state, peer, &auth_url("state=s"), &[]).await;
+            assert_eq!(res.status(), expected, "{peer}");
+        }
+        // Clients behind a trusted proxy: the forwarded IPv6 is grouped too.
+        let state = state_with_auth_limits_proxied(2, 10_000, 600, "10.0.0.5");
+        for (client, expected) in [
+            ("2001:db8:9:1::10", StatusCode::SEE_OTHER),
+            ("2001:db8:9:1::11", StatusCode::SEE_OTHER),
+            ("2001:db8:9:1:bbbb::12", StatusCode::TOO_MANY_REQUESTS),
+            ("2001:db8:9:2::10", StatusCode::SEE_OTHER),
+        ] {
+            let res = get_from(
+                &state,
+                "10.0.0.5:4000",
+                &auth_url("state=s"),
+                &[("x-forwarded-for", client)],
+            )
+            .await;
+            assert_eq!(res.status(), expected, "{client}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_sign_ins_expire_after_the_configured_lifetime() {
+        let state = state_with_auth_limits(1000, 10_000, 600);
+        let mut browser = Browser::new(&state);
+        let res = browser.get(&auth_url("state=s")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let cookie = res.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.contains("Max-Age=600"), "{cookie}");
+        let uid = uid_of(&res);
+        assert!(state.get_interaction(&uid).is_some());
+
+        // Past the lifetime the row is expired: refused when used.
+        state.set_interaction_expiry_for_test(0);
+        assert!(state.get_interaction(&uid).is_none());
+        let res = browser.get(&format!("/interaction/{uid}")).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // ...and pruned.
+        assert_eq!(pending_rows(&state), 1, "still on disk until pruned");
+        assert_eq!(state.prune_expired(), 1);
+        assert_eq!(pending_rows(&state), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_rows_have_a_global_cap_and_nothing_is_evicted() {
+        let state = state_with_auth_limits(1000, 2, 600);
+        let mut uids = Vec::new();
+        for i in 0..2 {
+            let res = get_from(
+                &state,
+                &format!("203.0.113.{i}:4000"),
+                &auth_url("state=s"),
+                &[],
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            uids.push(uid_of(&res));
+        }
+        let res = get_from(&state, "203.0.113.50:4000", &auth_url("state=s"), &[]).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(retry_after_of(&res) >= 1);
+        assert!(res.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(pending_rows(&state), 2);
+        for uid in &uids {
+            assert!(
+                state.get_interaction(uid).is_some(),
+                "existing pending kept"
+            );
+        }
+        // Once the old ones expire, they are pruned on the next write and
+        // new sign-ins fit again.
+        state.set_interaction_expiry_for_test(0);
+        let res = get_from(&state, "203.0.113.51:4000", &auth_url("state=s"), &[]).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(pending_rows(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn auth_scope_requires_openid_and_single_space_separators() {
+        let state = test_state();
+        let before = pending_rows(&state);
+        for scope in [
+            "profile%20email",
+            "email",
+            "openid%09email",
+            "openid%20%20email",
+            "%20openid",
+        ] {
+            let res = get_from(
+                &state,
+                "127.0.0.1:5000",
+                &auth_url(&format!("scope={scope}&state=s1")),
+                &[],
+            )
+            .await;
+            let loc = redirect_error(&res);
+            assert!(loc.contains("error=invalid_scope"), "{scope}: {loc}");
+        }
+        assert_eq!(pending_rows(&state), before, "no row");
+        let mut browser = Browser::new(&state);
+        let uid = browser.start(&auth_url("scope=openid%20profile")).await;
+        assert_eq!(state.get_interaction(&uid).unwrap().scope, "openid profile");
     }
 }

@@ -169,25 +169,36 @@ pub fn parse_auth_query(query: &str) -> Result<AuthParams, Box<(AuthParams, Boun
         None => Ok(params),
     }
 }
-/// Collapse duplicate scopes and check the allowlist. A missing scope keeps
-/// the old default, `openid profile email`.
+/// Collapse duplicate scopes and check the allowlist. A missing or empty
+/// scope keeps the old default, `openid profile email`.
 ///
-/// `Err(())` means a scope outside [`ALLOWED_SCOPES`] (`invalid_scope`).
+/// A scope that is sent must include `openid` (OpenID Connect Core §3.1.2.1),
+/// and scopes may only be separated by single spaces (RFC 6749 §3.3): a tab,
+/// another whitespace character, a double space or a leading or trailing
+/// space is refused.
+///
+/// `Err(())` means `invalid_scope`.
 pub fn normalize_scope(scope: Option<&str>) -> Result<String, ()> {
     let Some(scope) = scope else {
         return Ok(ALLOWED_SCOPES.join(" "));
     };
+    if scope.is_empty() {
+        return Ok(ALLOWED_SCOPES.join(" "));
+    }
+    if scope.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return Err(());
+    }
     let mut out: Vec<&str> = Vec::new();
-    for s in scope.split_whitespace() {
-        if !ALLOWED_SCOPES.contains(&s) {
+    for s in scope.split(' ') {
+        if s.is_empty() || !ALLOWED_SCOPES.contains(&s) {
             return Err(());
         }
         if !out.contains(&s) {
             out.push(s);
         }
     }
-    if out.is_empty() {
-        return Ok(ALLOWED_SCOPES.join(" "));
+    if !out.contains(&"openid") {
+        return Err(());
     }
     Ok(out.join(" "))
 }
@@ -283,13 +294,27 @@ mod tests {
         assert_eq!(normalize_scope(None).unwrap(), "openid profile email");
         assert_eq!(normalize_scope(Some("")).unwrap(), "openid profile email");
         assert_eq!(
-            normalize_scope(Some("openid openid  email")).unwrap(),
+            normalize_scope(Some("openid openid email")).unwrap(),
             "openid email"
         );
         assert_eq!(
-            normalize_scope(Some("email profile")).unwrap(),
-            "email profile"
+            normalize_scope(Some("openid email profile")).unwrap(),
+            "openid email profile"
         );
+        // #105 part 2 (Tess): `openid` is required when a scope is sent.
+        assert!(normalize_scope(Some("profile email")).is_err());
+        assert!(normalize_scope(Some("email")).is_err());
+        // Scopes are separated by single spaces only (RFC 6749 §3.3).
+        for bad in [
+            "openid\temail",
+            "openid\nemail",
+            "openid\u{a0}email",
+            "openid  email",
+            " openid",
+            "openid ",
+        ] {
+            assert!(normalize_scope(Some(bad)).is_err(), "{bad:?}");
+        }
         assert!(normalize_scope(Some("openid admin")).is_err());
         assert!(normalize_scope(Some("offline_access")).is_err());
         assert!(normalize_scope(Some("OpenID")).is_err());

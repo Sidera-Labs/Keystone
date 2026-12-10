@@ -12,9 +12,7 @@ use axum::{
 use serde::Deserialize;
 
 use super::session::{append_cookie, current_session, session_cookie};
-use super::state::{
-    expires_in, random_token, AppState, AuthCode, Interaction, TTL_CODE, TTL_INTERACTION,
-};
+use super::state::{expires_in, random_token, AppState, AuthCode, Interaction, TTL_CODE};
 use crate::cookies::{read_cookie, tokens_match, CookieSpec};
 use crate::csrf::{csrf_cookie, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
 use crate::throttle::login_keys;
@@ -30,13 +28,13 @@ const EXPIRED: &str =
 
 /// Cookie that ties an interaction to the browser that started `/auth`.
 /// Scoped to this interaction's path; Lax so the top-level redirect carries it.
-pub fn binding_cookie(uid: &str, value: &str, secure: bool) -> String {
+pub fn binding_cookie(uid: &str, value: &str, secure: bool, max_age: u64) -> String {
     CookieSpec {
         name: BINDING_COOKIE,
         value,
         path: &format!("/interaction/{}", percent_encode(uid)),
         same_site: "Lax",
-        max_age: TTL_INTERACTION,
+        max_age,
         secure,
     }
     .header_value()

@@ -1,11 +1,13 @@
 use axum::{
+    extract::ConnectInfo,
     extract::State,
     http::{header, StatusCode, Uri},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde_json::json;
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::auth_bounds::{self, AuthParams, BoundsError};
@@ -17,7 +19,7 @@ use super::logout::{end_session_confirm, end_session_get, end_session_post, end_
 use super::pkce;
 use super::session::current_session;
 use super::setup::{get_setup, post_setup, root};
-use super::state::{expires_in, random_token, AppState, Interaction, TTL_INTERACTION};
+use super::state::{expires_in, random_token, AppState, Interaction, NewInteraction};
 use super::token::{revocation, token};
 
 pub fn oidc_router() -> Router<AppState> {
@@ -42,9 +44,19 @@ pub fn oidc_router() -> Router<AppState> {
 
 async fn authorize(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: axum::http::HeaderMap,
     uri: Uri,
 ) -> Response {
+    // #105: per-client-IP rate limit, before parsing or writing anything.
+    // Same client-IP logic as the login throttle.
+    let ip = super::interaction::client_ip(&state, &headers, peer);
+    if let Err(retry_after) = state.auth_rate_check(&ip) {
+        return too_many(
+            retry_after,
+            "Too many sign-in requests from your address. Try again shortly.",
+        );
+    }
     // #105: bound the raw query and every parameter before anything else,
     // so a refused request writes no pending sign-in row and sets no cookie.
     let q = match auth_bounds::parse_auth_query(uri.query().unwrap_or("")) {
@@ -149,7 +161,7 @@ async fn authorize(
         nonce: q.nonce,
         code_challenge: q.code_challenge.unwrap_or_default(),
         binding,
-        expires_at: expires_in(TTL_INTERACTION),
+        expires_at: expires_in(state.config.interaction_ttl_secs),
     };
 
     // Already signed in here: skip the login page (single sign-on), unless the
@@ -170,13 +182,29 @@ async fn authorize(
         return Redirect::to(&with_query(&request.redirect_uri, &params)).into_response();
     }
 
-    let cookie = binding_cookie(&uid, &request.binding, state.secure_cookies());
-    if state.put_interaction(request).is_err() {
-        return (
+    let cookie = binding_cookie(
+        &uid,
+        &request.binding,
+        state.secure_cookies(),
+        state.config.interaction_ttl_secs,
+    );
+    // #105: global cap on live pending sign-ins. Expired ones are pruned
+    // first; nothing is evicted to make room.
+    match state.put_new_interaction(request, state.config.pending_interactions_max) {
+        NewInteraction::Stored => {}
+        NewInteraction::Full => {
+            return too_many(
+                PENDING_FULL_RETRY_SECS,
+                "Too many sign-ins are waiting. Try again in a few minutes.",
+            );
+        }
+        NewInteraction::StoreFailed => {
+            return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"server_error","error_description":"could not save the sign-in"})),
         )
             .into_response();
+        }
     }
     (
         [(header::SET_COOKIE, cookie)],
@@ -238,4 +266,19 @@ fn auth_error(
         return Redirect::to(&with_query(&state.client.redirect_uri, &params)).into_response();
     }
     super::interaction::html(page_status, crate::views::error_page(description))
+}
+
+/// `Retry-After` when the global cap on pending sign-ins is reached: pending
+/// rows live at most 10 minutes by default, so a slot frees up soon.
+const PENDING_FULL_RETRY_SECS: u64 = 60;
+
+/// 429 with `Retry-After`, on the HTML error page.
+fn too_many(retry_after: u64, message: &str) -> Response {
+    let mut res = super::interaction::html(
+        StatusCode::TOO_MANY_REQUESTS,
+        crate::views::error_page(message),
+    );
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from(retry_after));
+    res
 }

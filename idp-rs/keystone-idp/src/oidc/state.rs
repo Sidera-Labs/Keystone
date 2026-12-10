@@ -24,7 +24,8 @@ use crate::users::{UserClaims, UserStore};
 pub const TTL_ACCESS: u64 = 3600;
 pub const TTL_ID: u64 = 3600;
 pub const TTL_CODE: u64 = 600;
-pub const TTL_INTERACTION: u64 = 3600;
+/// Client IPs tracked by the `/auth` rate limit at once.
+pub const AUTH_RATE_MAX_IPS: usize = 10_000;
 pub const TTL_SESSION: u64 = 14 * 24 * 60 * 60;
 
 #[derive(Clone)]
@@ -155,6 +156,8 @@ pub struct OidcRuntime {
     /// In-flight reservations; tallies live in `store`. Lock order: this,
     /// then `store`.
     throttle: Mutex<Throttle>,
+    /// Per-IP `/auth` rate limit, in memory (#105).
+    auth_rate: Mutex<crate::auth_rate::AuthRateLimit>,
 }
 
 impl std::fmt::Debug for OidcRuntime {
@@ -190,6 +193,11 @@ impl OidcRuntime {
         let public_jwks = public_jwks_document(&keys.jwks).map_err(|e| e.to_string())?;
         let setup_code = users.is_empty().then(new_setup_code);
         let local_ips = local_addresses(config.setup_trust_gateway);
+        let auth_rate = crate::auth_rate::AuthRateLimit::new(
+            config.auth_rate_limit,
+            config.auth_rate_window_secs,
+            AUTH_RATE_MAX_IPS,
+        );
         Ok(Self {
             config,
             client,
@@ -200,6 +208,7 @@ impl OidcRuntime {
             public_jwks,
             store: Mutex::new(store),
             throttle: Mutex::new(Throttle::default()),
+            auth_rate: Mutex::new(auth_rate),
         })
     }
 
@@ -314,6 +323,11 @@ impl OidcRuntime {
 
     pub fn take_interaction(&self, uid: &str) -> StoreResult<Option<Interaction>> {
         self.db().take(Kind::Interaction, uid)
+    }
+
+    #[cfg(test)]
+    pub fn set_interaction_expiry_for_test(&self, expires_at: u64) {
+        self.db().set_interaction_expiry_for_test(expires_at)
     }
 
     #[cfg(test)]
@@ -739,6 +753,51 @@ fn parse_default_gateway(routes: &str) -> Option<std::net::Ipv4Addr> {
 /// Expiry `secs` from now, in epoch milliseconds.
 pub fn expires_in(secs: u64) -> u64 {
     now_ms() + secs * 1000
+}
+
+/// Outcome of storing a new pending sign-in from `/auth`.
+pub enum NewInteraction {
+    Stored,
+    /// The global cap on live pending rows is reached.
+    Full,
+    StoreFailed,
+}
+
+impl OidcRuntime {
+    /// Count one `/auth` request from client `ip` against the per-IP rate
+    /// limit. `Err(retry_after_secs)` when over it.
+    pub fn auth_rate_check(&self, ip: &str) -> Result<(), u64> {
+        let mut limiter = self.auth_rate.lock().expect("auth rate lock");
+        limiter.check(ip, now_ms())
+    }
+
+    /// Store a new pending sign-in unless `max_live` live ones already exist.
+    /// Expired rows are pruned first. Nothing is ever evicted to make room,
+    /// so a sign-in in progress is never dropped (#105).
+    pub fn put_new_interaction(&self, i: Interaction, max_live: usize) -> NewInteraction {
+        let db = self.db();
+        let saved = db.atomic(|db| {
+            let now = now_ms();
+            db.prune_expired_interactions(now)?;
+            if db.live_interactions(now)? >= max_live {
+                return Ok(false);
+            }
+            db.put(
+                Kind::Interaction,
+                &i.uid,
+                &i,
+                None,
+                Some(&i.client_id),
+                i.expires_at,
+            )?;
+            Ok(true)
+        });
+        match saved {
+            Ok(true) => NewInteraction::Stored,
+            Ok(false) => NewInteraction::Full,
+            Err(_) => NewInteraction::StoreFailed,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,54 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Bounds on unauthenticated `/auth`: rate limit, pending lifetime and cap (#105, part 2)
+
+- **Per-IP rate limit on `/auth`.** Each client IP may send
+  `KEYSTONE_AUTH_RATE_LIMIT` `/auth` requests per
+  `KEYSTONE_AUTH_RATE_WINDOW_SECS` (defaults 30 per 60 seconds). The client
+  IP is the one the login throttle uses: the TCP peer, or, behind an
+  allowlisted proxy, the rightmost untrusted `X-Forwarded-For` hop. Over the
+  limit, `/auth` answers 429 with `Retry-After` on the error page and writes
+  no row. The check runs before the query is parsed. The counters are held in
+  memory (they reset on restart) and track at most 10 000 IPs. A window that
+  is still counting is never dropped to make room, so rotating IPs cannot
+  reset a count; a new IP is refused with 429 while every slot is live. They
+  are kept apart from the login throttle's table on purpose: that table
+  evicts unlocked tallies when full, so a flood of `/auth` IPs could
+  otherwise push out login failure counts.
+- **IPv6 clients are limited per /64.** The `/auth` rate limit keys an IPv6
+  client by its /64 prefix, so one host holding a whole /64 shares one
+  allowance and cannot rotate addresses to dodge the limit or to fill the
+  10 000-key map. IPv4 is keyed by the full address, and an IPv4-mapped
+  IPv6 address (`::ffff:a.b.c.d`) is keyed as its IPv4 address. This applies
+  to the TCP peer and to a client IP taken from a trusted proxy alike.
+- **Pending sign-in lifetime: 10 minutes** (was 1 hour), set by
+  `KEYSTONE_INTERACTION_TTL_SECS` (default 600). The `ks_interaction` cookie
+  gets the same `Max-Age`. An expired row is refused when it is used. Expired
+  rows are pruned at startup, every 10 minutes, and before each new
+  pending row is written.
+- **Global cap on pending sign-ins:** `KEYSTONE_PENDING_INTERACTIONS_MAX`
+  live pending rows (default 10 000). When it is reached, a new `/auth` that
+  would add a row gets 429 with `Retry-After: 60` and writes nothing. Expired
+  rows are pruned first. Nothing is evicted to make room, so a sign-in in
+  progress is never dropped. SSO reuse and `prompt=none` write no pending
+  row and are not affected by the cap.
+- **Scope (from Tess):** a `scope` that is sent must include `openid`; for
+  example `profile email` is refused with an `invalid_scope` redirect. A
+  missing or empty `scope` still defaults to `openid profile email`. Scopes
+  may only be separated by single spaces (RFC 6749 §3.3): a tab or other
+  whitespace, a double space, or a leading or trailing space is refused as
+  `invalid_scope`.
+- The four new env settings must be whole numbers of 1 or more. Any other
+  value refuses to boot, so a typo cannot silently turn a limit off.
+- New repeatable script `scripts/check-auth-flood.sh` (needs `IDP_BIN`): it
+  sends 2,000 `/auth` requests from one IP to its own IdP and checks that at
+  most the rate-limit allowance of pending rows was added, that `keystone.db`
+  grew by less than 1 MB, and that some request got 429.
+- **Breaking change:** `/auth` is now rate limited per IP, pending sign-ins
+  expire after 10 minutes instead of 1 hour, and a scope without `openid` is
+  refused.
+
 ### Bounds on unauthenticated `/auth`: size caps and a scope allowlist (#105, part 1)
 
 - `/auth` checks the raw query string and every parameter before anything is

@@ -393,6 +393,39 @@ impl StateDb {
         self.throttle_count().unwrap_or(0)
     }
 
+    /// Delete expired pending sign-in rows only.
+    pub fn prune_expired_interactions(&self, now: u64) -> StoreResult<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM oidc_state WHERE kind = 'interaction' AND expires_at <= ?1",
+                rusqlite::params![now as i64],
+            )
+            .map_err(|e| failed(Kind::Interaction, e))
+    }
+
+    /// Live pending sign-in rows (not yet expired).
+    pub fn live_interactions(&self, now: u64) -> StoreResult<usize> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM oidc_state WHERE kind = 'interaction' AND expires_at > ?1",
+                rusqlite::params![now as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n.max(0) as usize)
+            .map_err(|e| failed(Kind::Interaction, e))
+    }
+
+    /// Tests: move every pending sign-in row's expiry to `expires_at` (ms).
+    #[cfg(test)]
+    pub fn set_interaction_expiry_for_test(&self, expires_at: u64) {
+        self.conn
+            .execute(
+                "UPDATE oidc_state SET expires_at = ?1 WHERE kind = 'interaction'",
+                rusqlite::params![expires_at as i64],
+            )
+            .unwrap();
+    }
+
     #[cfg(test)]
     pub fn count_kind(&self, kind: Kind) -> usize {
         self.conn

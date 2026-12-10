@@ -80,6 +80,12 @@ fn main() -> ExitCode {
         }
     };
 
+    // #105: prune expired rows at startup, so pending sign-ins left by a
+    // previous run (up to an hour old before this change) are gone before
+    // the first request.
+    let removed = runtime.prune_expired();
+    tracing::debug!(removed, "pruned expired provider state at startup");
+
     if let Some(code) = runtime.setup_code() {
         // Plain stderr as well as the log, so `docker compose logs idp` shows
         // it regardless of RUST_LOG.

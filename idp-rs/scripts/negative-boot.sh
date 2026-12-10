@@ -164,6 +164,15 @@ run_expect_fail "invalid KEYSTONE_HSTS_MAX_AGE" "KEYSTONE_HSTS_MAX_AGE must be a
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
   KEYSTONE_HSTS_MAX_AGE=1year
 
+# #105: the /auth limits must be whole numbers of 1 or more.
+run_expect_fail "invalid KEYSTONE_AUTH_RATE_LIMIT" "KEYSTONE_AUTH_RATE_LIMIT must be a whole number from 1" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_AUTH_RATE_LIMIT=0
+
+run_expect_fail "invalid KEYSTONE_INTERACTION_TTL_SECS" "KEYSTONE_INTERACTION_TTL_SECS must be a whole number from 1" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  KEYSTONE_INTERACTION_TTL_SECS=ten
+
 # #106: production refuses a plain-http ISSUER; dev still allows loopback http.
 run_expect_fail "production with an http ISSUER" "ISSUER must be an https:// URL with a host" \
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \

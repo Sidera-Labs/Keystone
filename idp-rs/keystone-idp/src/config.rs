@@ -26,6 +26,20 @@ pub struct Config {
     /// `None` = default (one year). Sent only when `ISSUER` is `https:` and
     /// not in development; `Some(0)` turns it off (#85).
     pub hsts_max_age: Option<u64>,
+    /// `KEYSTONE_AUTH_RATE_LIMIT`: `/auth` requests allowed per client IP
+    /// per window (#105). Default 30.
+    pub auth_rate_limit: u32,
+    /// `KEYSTONE_AUTH_RATE_WINDOW_SECS`: the `/auth` rate-limit window in
+    /// seconds (#105). Default 60.
+    pub auth_rate_window_secs: u64,
+    /// `KEYSTONE_INTERACTION_TTL_SECS`: how long a pending sign-in (`/auth`
+    /// interaction row and its `ks_interaction` cookie) lives (#105).
+    /// Default 600 (10 minutes).
+    pub interaction_ttl_secs: u64,
+    /// `KEYSTONE_PENDING_INTERACTIONS_MAX`: live pending sign-in rows allowed
+    /// at once; a new `/auth` that would add one past this gets 429 (#105).
+    /// Default 10 000.
+    pub pending_interactions_max: usize,
 }
 
 impl Config {
@@ -46,6 +60,11 @@ impl Config {
         )?;
         let setup_trust_gateway = env_flag("KEYSTONE_SETUP_TRUST_GATEWAY");
         let hsts_max_age = hsts_max_age(env::var("KEYSTONE_HSTS_MAX_AGE").ok().as_deref())?;
+        let auth_rate_limit = positive_env("KEYSTONE_AUTH_RATE_LIMIT", 30)? as u32;
+        let auth_rate_window_secs = positive_env("KEYSTONE_AUTH_RATE_WINDOW_SECS", 60)?;
+        let interaction_ttl_secs = positive_env("KEYSTONE_INTERACTION_TTL_SECS", 600)?;
+        let pending_interactions_max =
+            positive_env("KEYSTONE_PENDING_INTERACTIONS_MAX", 10_000)? as usize;
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
@@ -60,6 +79,10 @@ impl Config {
             trusted_proxies,
             setup_trust_gateway,
             hsts_max_age,
+            auth_rate_limit,
+            auth_rate_window_secs,
+            interaction_ttl_secs,
+            pending_interactions_max,
         })
     }
 }
@@ -160,6 +183,23 @@ fn hsts_max_age(value: Option<&str>) -> Result<Option<u64>, SecurityError> {
     }
 }
 
+/// A whole number greater than zero from the environment; unset or empty is
+/// `default`. Anything else refuses to boot, so a typo cannot silently turn a
+/// limit off.
+fn positive_env(name: &str, default: u64) -> Result<u64, SecurityError> {
+    match env::var(name) {
+        Err(_) => Ok(default),
+        Ok(v) if v.trim().is_empty() => Ok(default),
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 && n <= u32::MAX as u64 => Ok(n),
+            _ => Err(SecurityError::new(format!(
+                "{name} must be a whole number from 1 to {}, got `{v}`",
+                u32::MAX
+            ))),
+        },
+    }
+}
+
 fn env_flag(name: &str) -> bool {
     matches!(
         env::var(name)
@@ -237,6 +277,10 @@ mod tests {
             trusted_proxies: TrustedProxies::default(),
             setup_trust_gateway: false,
             hsts_max_age: None,
+            auth_rate_limit: 30,
+            auth_rate_window_secs: 60,
+            interaction_ttl_secs: 600,
+            pending_interactions_max: 10_000,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.to_ascii_lowercase().contains("password"));
