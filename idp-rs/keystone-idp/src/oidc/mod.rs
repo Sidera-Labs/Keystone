@@ -1965,4 +1965,171 @@ mod parity_tests {
             "restored after a failed write"
         );
     }
+
+    // ---- #102: no-store on /token and /me; nosniff everywhere ----
+
+    impl Browser {
+        /// A request that returns the whole response, so headers can be checked.
+        async fn request(
+            &mut self,
+            method: &str,
+            uri: &str,
+            auth: Option<String>,
+            content_type: Option<&str>,
+            body: String,
+        ) -> Response {
+            let mut req = Request::builder().method(method).uri(uri);
+            if let Some(a) = auth {
+                req = req.header(header::AUTHORIZATION, a);
+            }
+            if let Some(ct) = content_type {
+                req = req.header(header::CONTENT_TYPE, ct);
+            }
+            self.send(req, Body::from(body)).await
+        }
+
+        async fn token_request(&mut self, code: &str) -> Response {
+            self.request(
+                "POST",
+                "/token",
+                Some(basic("ci-test-client-secret")),
+                Some("application/x-www-form-urlencoded"),
+                format!(
+                    "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
+                ),
+            )
+            .await
+        }
+    }
+
+    fn header_values(res: &Response, name: header::HeaderName) -> Vec<String> {
+        res.headers()
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn assert_nosniff_once(res: &Response, what: &str) {
+        assert_eq!(
+            header_values(res, header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "nosniff exactly once: {what}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_responses_are_no_store_and_no_cache() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let code = code_from(&browser.sign_in().await);
+        let res = browser.token_request(&code).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(header_values(&res, header::CACHE_CONTROL), ["no-store"]);
+        assert_eq!(header_values(&res, header::PRAGMA), ["no-cache"]);
+        assert_nosniff_once(&res, "/token 200");
+
+        // Error: the same code again (used up) -> invalid_grant.
+        let res = browser.token_request(&code).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(header_values(&res, header::CACHE_CONTROL), ["no-store"]);
+        assert_eq!(header_values(&res, header::PRAGMA), ["no-cache"]);
+
+        // Error: bad client credentials -> 401.
+        let res = browser
+            .request(
+                "POST",
+                "/token",
+                Some(basic("wrong-secret")),
+                Some("application/x-www-form-urlencoded"),
+                "grant_type=authorization_code&code=x&redirect_uri=http://localhost:8080/callback"
+                    .into(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(header_values(&res, header::CACHE_CONTROL), ["no-store"]);
+        assert_eq!(header_values(&res, header::PRAGMA), ["no-cache"]);
+
+        // Extractor rejection: no form content type -> 415, still no-store.
+        let res = browser
+            .request(
+                "POST",
+                "/token",
+                Some(basic("ci-test-client-secret")),
+                Some("application/json"),
+                "{}".into(),
+            )
+            .await;
+        assert!(res.status().is_client_error(), "{}", res.status());
+        assert_eq!(
+            header_values(&res, header::CACHE_CONTROL),
+            ["no-store"],
+            "{}",
+            res.status()
+        );
+        assert_eq!(header_values(&res, header::PRAGMA), ["no-cache"]);
+
+        // Method not allowed on /token.
+        let res = browser.get("/token").await;
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(header_values(&res, header::CACHE_CONTROL), ["no-store"]);
+        assert_eq!(header_values(&res, header::PRAGMA), ["no-cache"]);
+    }
+
+    #[tokio::test]
+    async fn userinfo_responses_are_no_store() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        let access = browser.access_token_for_new_sign_in().await;
+        for (auth, expected) in [
+            (Some(format!("Bearer {access}")), StatusCode::OK),
+            (
+                Some("Bearer not-a-token".to_string()),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let res = browser
+                .request("GET", "/me", auth, None, String::new())
+                .await;
+            assert_eq!(res.status(), expected);
+            assert_eq!(
+                header_values(&res, header::CACHE_CONTROL),
+                ["no-store"],
+                "{expected}"
+            );
+            assert_nosniff_once(&res, "/me");
+        }
+    }
+
+    #[tokio::test]
+    async fn nosniff_is_on_every_kind_of_response() {
+        let state = test_state();
+        let mut browser = Browser::new(&state);
+        for uri in [
+            "/healthz",
+            "/.well-known/openid-configuration",
+            "/jwks",
+            "/nonexistent",
+            // Redirect to the login page.
+            AUTH,
+            // Error: bad client -> 400 JSON.
+            "/auth?client_id=nobody&redirect_uri=http://localhost:8080/callback&response_type=code",
+        ] {
+            let res = browser.get(uri).await;
+            assert_nosniff_once(&res, uri);
+        }
+        let res = browser.get("/nonexistent").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        // 405 from the router.
+        let res = browser.get("/token/revocation").await;
+        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_nosniff_once(&res, "405");
+        // HTML pages already set nosniff: still exactly one.
+        let uid = browser.start(AUTH).await;
+        let res = browser.get(&format!("/interaction/{uid}")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_nosniff_once(&res, "login page");
+        assert_eq!(header_values(&res, header::CACHE_CONTROL), ["no-store"]);
+    }
 }

@@ -4,6 +4,20 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### No-store on /token and /me; nosniff on every response (#102)
+
+- One middleware layer in `http::app` adds `X-Content-Type-Options: nosniff`
+  to every response: JSON, redirects, 3xx/4xx/5xx, `/jwks`, discovery,
+  `/healthz`, the fallback 404 and router/extractor rejections (405, 415, 422).
+  Like the HSTS layer, it keeps a value a handler already set, so the HTML
+  pages that set `nosniff` themselves still send it once.
+- Every `/token` response (success, OAuth error, 401, 405, 415) sends
+  `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 §5.1). Every
+  `/me` response (200 and 401) sends `Cache-Control: no-store`.
+  `/token/revocation` returns an empty body and is unchanged.
+- No new dependencies; existing HTML headers (CSP, Referrer-Policy, no-store)
+  are unchanged.
+
 ### PKCE with S256 is required on every code flow (H1)
 
 - `/auth` now requires `code_challenge` (43 base64url characters) and

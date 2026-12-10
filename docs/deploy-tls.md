@@ -269,6 +269,10 @@ So, in order:
   `X-Content-Type-Options: nosniff`, a strict CSP
   (`default-src 'none'; style-src 'unsafe-inline'; …`), and
   `Referrer-Policy: no-referrer`. These are independent of TLS.
+- **Response headers on every route:** the IdP sends
+  `X-Content-Type-Options: nosniff` on every response, including JSON, redirects
+  and errors. `/token` and `/me` also send `Cache-Control: no-store`, and
+  `/token` sends `Pragma: no-cache`.
 
 ## Back-channel URL
 

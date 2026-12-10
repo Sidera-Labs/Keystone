@@ -21,6 +21,9 @@ pub fn app(state: AppState) -> Router {
         .merge(healthz::routes())
         .merge(oidc_router())
         .layer(middleware::from_fn_with_state(state.clone(), hsts))
+        // Outer layer: every response, including the fallback 404 and the
+        // router/extractor rejections (405, 415, 422), passes through here.
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -79,6 +82,50 @@ async fn hsts(
         }
     }
     res
+}
+
+/// Responses that carry tokens or user claims must not be cached
+/// (RFC 6749 §5.1 for the token endpoint). `/token/revocation` answers with an empty body and is left
+/// alone.
+fn no_store_path(path: &str) -> bool {
+    path == "/token" || path == "/me"
+}
+
+/// `X-Content-Type-Options: nosniff` on every response; `Cache-Control:
+/// no-store` on `/token` and `/me`, plus `Pragma: no-cache` on `/token`.
+/// A value a handler already set is kept rather than sent twice (the HTML
+/// pages set `nosniff` and `no-store` themselves).
+async fn security_headers(req: Request, next: Next) -> Response {
+    let no_store = no_store_path(req.uri().path());
+    let token_endpoint = req.uri().path() == "/token";
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    insert_if_absent(
+        h,
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if no_store {
+        insert_if_absent(
+            h,
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    if token_endpoint {
+        insert_if_absent(h, header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    res
+}
+
+fn insert_if_absent(
+    headers: &mut axum::http::HeaderMap,
+    name: axum::http::HeaderName,
+    value: HeaderValue,
+) {
+    if !headers.contains_key(&name) {
+        headers.insert(name, value);
+    }
 }
 
 pub use healthz::HealthzBody;
