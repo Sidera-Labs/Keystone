@@ -266,6 +266,18 @@ impl UserStore {
             return None;
         }
         let user = self.find_by_username(username);
+        // bcrypt compares only the first 72 bytes, so a longer password could
+        // sign in with a different tail. Refuse it, but still spend one bcrypt
+        // verify against the same hash a wrong password would use, so the
+        // timing and the failure look like any invalid credentials (#103).
+        if crate::security::password_too_long(password) {
+            let hash = match user {
+                Some(u) => u.password_hash.as_str(),
+                None => absent_user_hash(),
+            };
+            let _ = bcrypt::verify("", hash);
+            return None;
+        }
         // Always spend the bcrypt work, even on a miss, so response time does not
         // reveal whether the username exists (JS `ABSENT_USER_HASH`).
         let hash = match user {

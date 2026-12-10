@@ -4,6 +4,26 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Passwords over 72 bytes are refused (bcrypt truncation, #103)
+
+- bcrypt only uses the first 72 bytes of a password. `/setup`,
+  `keystone-idp user add`, `keystone-idp user passwd` and a set
+  `KEYSTONE_DEMO_PASSWORD` (refuses to boot) now refuse a password longer than
+  72 UTF-8 **bytes** (bytes, not characters), before anything is hashed or
+  stored. The setup form shows: "Use a password of 72 characters or fewer
+  (fewer if it has accents or emoji)." On that error the password input gets
+  `aria-invalid="true"` and `aria-describedby="password_help error"`, pointing
+  at the error box (which now has `id="error"`). No password field has
+  `maxlength`.
+- At login, a submitted password over 72 bytes is refused as invalid
+  credentials with the usual "Invalid username or password", still counts
+  toward the throttle, and still spends one bcrypt verify so the timing matches
+  a wrong password. It is never truncated and compared.
+- The setup form hint now says the 72-byte limit.
+- **Upgrade note:** a password that was longer than 72 bytes when it was set
+  (before this change) was stored as its first 72 bytes, so that 72-byte prefix
+  still signs in. Reset such passwords with `keystone-idp user passwd`.
+
 ### No-store on /token and /me; nosniff on every response (#102)
 
 - One middleware layer in `http::app` adds `X-Content-Type-Options: nosniff`

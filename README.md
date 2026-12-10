@@ -44,6 +44,14 @@ restart until the first admin exists; then `/setup` is gone for good. After
 that you are back at the sign-in you started, and every later sign-in is just
 username and password. The login page never pre-fills credentials.
 
+**Password length.** Passwords are at least 12 characters and at most 72 bytes
+in UTF-8 (fewer characters if the password has accents or emoji), because
+bcrypt ignores everything past 72 bytes. `/setup`, `keystone-idp user add` and
+`keystone-idp user passwd` refuse a longer password. At sign-in, a password
+over 72 bytes fails like a wrong password. If a password was set longer than 72
+bytes before this limit, it was stored as its first 72 bytes; reset it with
+`keystone-idp user passwd`.
+
 IdP discovery: http://localhost:3000/.well-known/openid-configuration
 
 Development is **opt-in**: only exact `KEYSTONE_DEV=1` or `KEYSTONE_DEV=true`

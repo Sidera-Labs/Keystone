@@ -58,6 +58,12 @@ Set a unique password in the environment; the IdP will not boot with a shipped p
                 .into(),
         ));
     }
+    // bcrypt would silently keep only the first 72 bytes (#103).
+    if password_too_long(password) {
+        return Err(SecurityError(format!(
+            "KEYSTONE_DEMO_PASSWORD is longer than {MAX_PASSWORD_BYTES} bytes. {PASSWORD_TOO_LONG}"
+        )));
+    }
     Ok(())
 }
 
@@ -123,6 +129,19 @@ pub fn fill_random(bytes: &mut [u8]) {
     rand::rngs::SysRng
         .try_fill_bytes(bytes)
         .expect("operating system RNG failed");
+}
+
+/// bcrypt only uses the first 72 bytes of a password, so anything longer is
+/// silently cut (#103). Counted in UTF-8 bytes, not characters.
+pub const MAX_PASSWORD_BYTES: usize = 72;
+
+/// Shown on the setup form and by the user CLI when a password is over
+/// [`MAX_PASSWORD_BYTES`]. Prism's copy.
+pub const PASSWORD_TOO_LONG: &str =
+    "Use a password of 72 characters or fewer (fewer if it has accents or emoji).";
+
+pub fn password_too_long(password: &str) -> bool {
+    password.len() > MAX_PASSWORD_BYTES
 }
 
 #[cfg(test)]
@@ -198,5 +217,13 @@ mod tests {
         )
         .is_ok());
         assert!(assert_boot_secrets("", "0123456789abcdef0123456789abcdef", false).is_ok());
+    }
+
+    #[test]
+    fn demo_password_over_72_bytes_refuses_to_boot() {
+        let client = "0123456789abcdef0123456789abcdef";
+        assert!(assert_boot_secrets(&"a".repeat(72), client, true).is_ok());
+        assert!(assert_boot_secrets(&"a".repeat(73), client, true).is_err());
+        assert!(assert_boot_secrets(&"\u{e9}".repeat(40), client, true).is_err());
     }
 }

@@ -101,7 +101,7 @@ fn layout(title: &str, body: &str) -> String {
 
 fn error_html(message: &str) -> String {
     format!(
-        r#"<p class="error" role="alert">{}</p>"#,
+        r#"<p id="error" class="error" role="alert">{}</p>"#,
         escape_html(message)
     )
 }
@@ -159,6 +159,13 @@ pub fn logout_confirm_page(xsrf: &str, host: &str) -> String {
 /// already-validated local path the operator came from (a login in progress).
 pub fn setup_page(csrf_token: &str, return_to: Option<&str>, error: Option<&str>) -> String {
     let error_html = error.map(error_html).unwrap_or_default();
+    // Only the over-72-byte error marks the password field invalid and points
+    // it at the error box as well as the hint (#103).
+    let password_aria = if error == Some(crate::security::PASSWORD_TOO_LONG) {
+        r#"aria-invalid="true" aria-describedby="password_help error""#
+    } else {
+        r#"aria-describedby="password_help""#
+    };
     let return_field = return_to
         .map(|r| {
             format!(
@@ -181,8 +188,8 @@ pub fn setup_page(csrf_token: &str, return_to: Option<&str>, error: Option<&str>
         <label for="username">Username</label>
         <input id="username" name="username" autocomplete="username" required>
         <label for="password">Password</label>
-        <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required aria-describedby="password_help">
-        <p id="password_help" class="muted">At least 12 characters.</p>
+        <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required {password_aria}>
+        <p id="password_help" class="muted">12 to 72 characters (fewer if it has accents or emoji).</p>
         <label for="confirm">Confirm password</label>
         <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="12" required>
         <button type="submit">Create admin</button>

@@ -217,6 +217,9 @@ fn assert_usable_password(password: &str) -> Result<(), String> {
     if is_denied_password(password) {
         return Err("That password is a shipped placeholder; the IdP refuses it at boot.".into());
     }
+    if crate::security::password_too_long(password) {
+        return Err(crate::security::PASSWORD_TOO_LONG.into());
+    }
     if password.chars().count() < MIN_PASSWORD_CHARS {
         return Err(format!(
             "Password must be at least {MIN_PASSWORD_CHARS} characters."
@@ -366,6 +369,21 @@ mod tests {
         assert!(add_user(base(), "ann", "CHANGEME", &f)
             .unwrap_err()
             .contains("placeholder"));
+    }
+
+    #[test]
+    fn add_and_passwd_refuse_passwords_over_72_bytes() {
+        let f = Flags::default();
+        let copy = crate::security::PASSWORD_TOO_LONG;
+        let multibyte = "\u{e9}".repeat(40); // 40 chars, 80 bytes
+        for long in ["a".repeat(73), multibyte] {
+            assert_eq!(add_user(base(), "ann", &long, &f).unwrap_err(), copy);
+            assert_eq!(set_password(base(), "alice", &long).unwrap_err(), copy);
+        }
+        // Exactly 72 bytes is fine for both.
+        let ok = "a".repeat(72);
+        assert!(add_user(base(), "ann", &ok, &f).is_ok());
+        assert!(set_password(base(), "alice", &ok).is_ok());
     }
 
     #[test]

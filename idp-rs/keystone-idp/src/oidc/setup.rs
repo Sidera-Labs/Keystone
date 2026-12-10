@@ -160,6 +160,11 @@ pub async fn post_setup(
         return retry(StatusCode::BAD_REQUEST, "The passwords do not match.");
     }
 
+    // Before anything is hashed or the setup code is claimed (#103).
+    if crate::security::password_too_long(&form.password) {
+        return retry(StatusCode::BAD_REQUEST, crate::security::PASSWORD_TOO_LONG);
+    }
+
     // Validate and hash (bcrypt) off the async workers.
     let path = state.users_path();
     let (username, password) = (form.username.clone(), form.password.clone());

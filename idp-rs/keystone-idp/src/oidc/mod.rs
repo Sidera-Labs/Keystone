@@ -1966,6 +1966,205 @@ mod parity_tests {
         );
     }
 
+    // ---- #103: refuse passwords over 72 bytes (bcrypt truncation) ----
+
+    const TOO_LONG_COPY: &str =
+        "Use a password of 72 characters or fewer (fewer if it has accents or emoji).";
+
+    fn pct(value: &str) -> String {
+        let mut out = String::new();
+        for b in value.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn password_input(html: &str) -> String {
+        let start = html
+            .find(r#"<input id="password""#)
+            .expect("password input");
+        let end = html[start..].find('>').unwrap() + start;
+        html[start..end].to_string()
+    }
+
+    #[tokio::test]
+    async fn setup_accepts_72_bytes_and_refuses_73_and_multibyte() {
+        // 72 ASCII bytes: accepted.
+        let state = unconfigured_state();
+        let code = state.setup_code().unwrap();
+        let mut browser = Browser::new(&state);
+        let csrf = browser.setup_page("/setup").await;
+        let pw72 = "a".repeat(72);
+        let res = browser
+            .submit_setup(&setup_fields(&csrf, &code, "ann", &pw72, &pw72))
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(body_text(res).await.contains("Keystone is ready"));
+
+        // 73 ASCII bytes, and 40 x "é" = 40 chars but 80 bytes: refused, with
+        // the exact copy, aria-invalid and aria-describedby -> the error box.
+        let multibyte = "é".repeat(40);
+        assert!(multibyte.chars().count() < 72 && multibyte.len() > 72);
+        for long in ["b".repeat(73), multibyte] {
+            let state = unconfigured_state();
+            let code = state.setup_code().unwrap();
+            let mut browser = Browser::new(&state);
+            let csrf = browser.setup_page("/setup").await;
+            let res = browser
+                .submit_setup(&setup_fields(&csrf, &code, "ann", &pct(&long), &pct(&long)))
+                .await;
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "{} bytes",
+                long.len()
+            );
+            let html = body_text(res).await;
+            assert!(html.contains(&format!(
+                r#"<p id="error" class="error" role="alert">{TOO_LONG_COPY}</p>"#
+            )));
+            let input = password_input(&html);
+            assert!(input.contains(r#"aria-invalid="true""#), "{input}");
+            assert!(
+                input.contains(r#"aria-describedby="password_help error""#),
+                "{input}"
+            );
+            assert!(!input.contains("maxlength"), "{input}");
+            assert!(!html.contains(&long), "never echoes a password back");
+            // Nothing was stored and the setup code was not used up.
+            assert!(state.setup_code().is_some());
+            assert!(!state.is_configured());
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_form_has_no_maxlength_and_no_aria_invalid_without_that_error() {
+        let state = unconfigured_state();
+        let code = state.setup_code().unwrap();
+        let mut browser = Browser::new(&state);
+        let res = browser.get("/setup").await;
+        let html = body_text(res).await;
+        assert!(!html.contains("maxlength"));
+        assert!(!html.contains("aria-invalid"));
+        assert!(html.contains("12 to 72 characters (fewer if it has accents or emoji)."));
+
+        // Another error (mismatch) does not mark the password invalid.
+        let csrf = browser.setup_page("/setup").await;
+        let res = browser
+            .submit_setup(&setup_fields(
+                &csrf,
+                &code,
+                "ann",
+                ADMIN_PW,
+                "something-else-1",
+            ))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let html = body_text(res).await;
+        assert!(html.contains("do not match"));
+        assert!(!password_input(&html).contains("aria-invalid"));
+        assert!(!html.contains(TOO_LONG_COPY));
+    }
+
+    /// A users.json whose alice hash was made by bcrypt from 72 "a" + a tail,
+    /// as an older version would have stored it (bcrypt keeps 72 bytes).
+    fn state_with_truncated_long_password(dir: &std::path::Path) -> AppState {
+        let stored = format!("{}stored-tail", "a".repeat(72));
+        let hash = bcrypt::hash(&stored, 4).unwrap();
+        // state_in writes a demo users.json, so overwrite it afterwards.
+        let base = state_in(dir, StateDb::in_memory().unwrap());
+        let users_path = dir.join("users.json");
+        std::fs::write(
+            &users_path,
+            format!(r#"[{{"id":"usr_alice","username":"alice","password_hash":"{hash}"}}]"#),
+        )
+        .unwrap();
+        let users = load_users(&users_path, "").unwrap();
+        let keys = {
+            let _env = crate::keys::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            load_key_material(dir).unwrap()
+        };
+        Arc::new(
+            OidcRuntime::new(
+                base.config.clone(),
+                keys,
+                users,
+                base.client.clone(),
+                StateDb::in_memory().unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn login_refuses_a_password_over_72_bytes_like_a_wrong_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_truncated_long_password(dir.path());
+        let mut browser = Browser::new(&state);
+        let prefix = "a".repeat(72);
+
+        // The original repro: 72-byte prefix + a different tail. bcrypt would
+        // have matched it; now it is refused with the generic message.
+        for submitted in [
+            format!("{prefix}different-tail"),
+            format!("{prefix}stored-tail"),
+            "é".repeat(40),
+        ] {
+            let uid = browser.start(AUTH).await;
+            let csrf = browser.login_page(&uid).await;
+            let res = browser.submit(&uid, &csrf, "alice", &pct(&submitted)).await;
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "{} bytes",
+                submitted.len()
+            );
+            assert!(!location_or_empty(&res).contains("code="));
+            let html = body_text(res).await;
+            assert!(html.contains("Invalid username or password"));
+            assert!(!html.contains(TOO_LONG_COPY), "login does not reveal why");
+            assert!(!password_input(&html).contains("aria-invalid"));
+        }
+
+        // Exactly 72 bytes (the prefix bcrypt stored) still signs in.
+        let uid = browser.start(AUTH).await;
+        let csrf = browser.login_page(&uid).await;
+        let res = browser.submit(&uid, &csrf, "alice", &prefix).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert!(location(&res).contains("code="));
+    }
+
+    fn location_or_empty(res: &Response) -> String {
+        res.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn over_72_byte_logins_count_toward_the_throttle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_truncated_long_password(dir.path());
+        let mut browser = Browser::new(&state);
+        let long = format!("{}x", "a".repeat(72));
+        let uid = browser.start(AUTH).await;
+        let mut csrf = browser.login_page(&uid).await;
+        for _ in 0..5 {
+            let res = browser.submit(&uid, &csrf, "alice", &long).await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            csrf = csrf_from(&body_text(res).await);
+        }
+        let res = browser.submit(&uid, &csrf, "alice", &"a".repeat(72)).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
     // ---- #102: no-store on /token and /me; nosniff everywhere ----
 
     impl Browser {
