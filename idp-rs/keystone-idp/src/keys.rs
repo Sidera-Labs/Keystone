@@ -9,7 +9,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use josekit::jwk::Jwk;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -166,7 +165,7 @@ pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysE
     }
 
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::security::fill_random(&mut bytes);
     let keys = vec![hex_encode(&bytes)];
 
     if let Some(parent) = file_path.parent() {

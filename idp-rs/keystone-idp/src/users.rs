@@ -284,7 +284,7 @@ fn absent_user_hash() -> &'static str {
     static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HASH.get_or_init(|| {
         let mut secret = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut secret);
+        crate::security::fill_random(&mut secret);
         bcrypt::hash(secret, 10).expect("bcrypt hash of random bytes")
     })
 }

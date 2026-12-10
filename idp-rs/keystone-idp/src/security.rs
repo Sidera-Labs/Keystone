@@ -115,6 +115,16 @@ pub fn assert_boot_secrets(
     Ok(())
 }
 
+/// Fill `bytes` from the operating system CSPRNG (`getrandom` via rand 0.10
+/// `SysRng`). Every secret and token in the IdP comes from here (#82).
+/// Panics if the OS RNG fails, rather than handing out a weak value.
+pub fn fill_random(bytes: &mut [u8]) {
+    use rand::TryRng;
+    rand::rngs::SysRng
+        .try_fill_bytes(bytes)
+        .expect("operating system RNG failed");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

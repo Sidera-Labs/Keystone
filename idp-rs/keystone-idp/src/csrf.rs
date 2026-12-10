@@ -8,7 +8,6 @@
 
 use axum::http::HeaderMap;
 use base64::Engine;
-use rand::RngCore;
 
 use crate::cookies::{read_cookie, tokens_match, CookieSpec};
 
@@ -17,7 +16,7 @@ const MAX_AGE_SEC: u64 = 3600;
 
 pub fn issue_csrf_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::security::fill_random(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 

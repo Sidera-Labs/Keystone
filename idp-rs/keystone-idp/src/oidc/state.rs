@@ -11,7 +11,6 @@ use josekit::jws::JwsHeader;
 use josekit::jws::RS256;
 use josekit::jwt::{self, JwtPayload};
 use josekit::Value as JoseValue;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -657,7 +656,7 @@ impl OidcRuntime {
 
 pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::security::fill_random(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -665,9 +664,12 @@ pub fn random_token() -> String {
 /// shown as XXXX-XXXX-XXXX: about 60 bits, behind a throttle.
 fn new_setup_code() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    let mut rng = rand::thread_rng();
     let chars: Vec<char> = (0..12)
-        .map(|_| ALPHABET[(rng.next_u32() as usize) % ALPHABET.len()] as char)
+        .map(|_| {
+            let mut word = [0u8; 4];
+            crate::security::fill_random(&mut word);
+            ALPHABET[(u32::from_le_bytes(word) as usize) % ALPHABET.len()] as char
+        })
         .collect();
     chars
         .chunks(4)

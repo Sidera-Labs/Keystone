@@ -22,7 +22,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Crypto (Slate lock): IdP signing via josekit — no DIY JWT
 josekit = "0.10"
-rand = "0.8"
+rand = "0.10"
 
 # Password verify — bcrypt for JS users.json parity (argon2 later for new hashes)
 bcrypt = "0.19"

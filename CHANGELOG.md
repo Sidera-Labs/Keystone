@@ -4,6 +4,13 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### rand 0.10 (#82)
+
+- Upgraded `rand` 0.8.8 → 0.10.4. Secret and token generation now goes
+  through `security::fill_random`, which reads the operating system CSPRNG
+  directly (`rand::rngs::SysRng`, i.e. `getrandom`). Lengths, encodings and
+  entropy are unchanged.
+
 ### HSTS from the IdP; forwarded proto/host read only from trusted proxies (#85)
 
 - In production, when `ISSUER` is `https:`, the IdP sends
