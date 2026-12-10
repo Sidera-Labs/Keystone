@@ -80,7 +80,8 @@ export USERS_FILE="$boot_dir/users.json"
 strong_secret=0123456789abcdef0123456789abcdef
 strong_password=correct-horse-production-password-42
 
-export ISSUER=http://localhost:3000
+# Production cases need an https ISSUER (#106); the http cases below set their own.
+export ISSUER=https://idp.example.test
 export PORT=3999
 
 # The demo password is optional (first-run setup needs none), but a user
@@ -162,5 +163,34 @@ run_expect_listen "compose address and 10.0.0.0/8 still boot" \
 run_expect_fail "invalid KEYSTONE_HSTS_MAX_AGE" "KEYSTONE_HSTS_MAX_AGE must be a whole number of seconds" \
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
   KEYSTONE_HSTS_MAX_AGE=1year
+
+# #106: production refuses a plain-http ISSUER; dev still allows loopback http.
+run_expect_fail "production with an http ISSUER" "ISSUER must be an https:// URL with a host" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  ISSUER=http://example.com
+
+run_expect_fail "production with an uppercase HTTP:// ISSUER" "ISSUER must be an https:// URL with a host" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  ISSUER=HTTP://example.com
+
+run_expect_fail "unset KEYSTONE_DEV with an http ISSUER" "ISSUER must be an https:// URL with a host" \
+  -u KEYSTONE_DEV KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  ISSUER=http://localhost:3000
+
+run_expect_fail "production with an uppercase HTTPS:// ISSUER" "ISSUER must be an https:// URL with a host" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  ISSUER=HTTPS://idp.example.test
+
+run_expect_fail "production with a leading space before https://" "ISSUER must be an https:// URL with a host" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  ISSUER=' https://idp.example.test'
+
+run_expect_fail "production with a bare https:// ISSUER (no host)" "ISSUER must be an https:// URL with a host" \
+  KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
+  ISSUER=https://
+
+run_expect_listen "dev with an http loopback ISSUER" \
+  KEYSTONE_DEV=1 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET=local-demo-secret \
+  ISSUER=http://127.0.0.1
 
 echo "all negative boot cases passed"

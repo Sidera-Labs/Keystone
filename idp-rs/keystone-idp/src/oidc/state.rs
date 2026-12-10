@@ -206,7 +206,7 @@ impl OidcRuntime {
     /// Secure cookies only under HTTPS: a browser drops a Secure cookie on
     /// plain HTTP, which would break the loopback profile (JS parity).
     pub fn secure_cookies(&self) -> bool {
-        self.config.issuer.starts_with("https:")
+        self.config.issuer_is_https()
     }
 
     pub fn public_jwks(&self) -> &serde_json::Value {

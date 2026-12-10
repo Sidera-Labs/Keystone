@@ -4,6 +4,30 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Production refuses a plain-http ISSUER (#106)
+
+- Outside development (`KEYSTONE_DEV` is not exactly `1` or `true`), the IdP
+  refuses to boot unless `ISSUER` starts with an exact lowercase `https://`
+  followed by a non-empty host, with no surrounding or inner whitespace.
+  `HTTPS://`, ` https://...` and a bare `https://` are refused. A plain-http
+  `ISSUER` drops the `Secure` flag on cookies and turns off HSTS. The boot
+  check, `Secure` cookies and HSTS share one helper, so they agree on what
+  counts as https. The raw `ISSUER` is never normalized, because it is also the
+  `iss` value. The error names `ISSUER` and the fix, including the local-lab
+  quick start (`cp .env.example .env`, which sets `KEYSTONE_DEV=1`), and does
+  not echo the value. There is no override flag.
+- Development still allows `http://localhost` and `http://127.0.0.1` ISSUERs.
+- `idp-rs/scripts/negative-boot.sh` gains cases for production with
+  `http://example.com`, production with uppercase `HTTP://` and `HTTPS://`, a
+  leading space before `https://`, a bare `https://` (no host), unset
+  `KEYSTONE_DEV` with http, and dev with http loopback (boots). Its existing
+  production cases now run with an https `ISSUER` so they still test their own
+  refusal.
+- **Breaking change:** a production deployment (or the default
+  `docker-compose.yml`, which is production by default) with an `http://`
+  `ISSUER` no longer boots. Use the TLS overlay (`ISSUER=https://...`) or, for a
+  local loopback lab only, set `KEYSTONE_DEV=1` as `.env.example` does.
+
 ### `/setup` refuses proxied requests (#104)
 
 - `/setup` (GET and POST) now answers `403` when the TCP peer is on

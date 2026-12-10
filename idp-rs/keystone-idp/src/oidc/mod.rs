@@ -2007,6 +2007,37 @@ mod parity_tests {
         );
     }
 
+    /// #106: every ISSUER the production boot check accepts must get Secure
+    /// cookies and HSTS; every one it refuses must get neither.
+    #[tokio::test]
+    async fn secure_cookies_and_hsts_agree_with_the_boot_check() {
+        let accepted = [
+            "https://idp.example.com",
+            "https://idp.example.com/",
+            "https://localhost:3443",
+        ];
+        let refused = [
+            "HTTPS://idp.example.com",
+            " https://idp.example.com",
+            "https://idp.example.com ",
+            "https://",
+            "http://idp.example.com",
+        ];
+        for issuer in accepted {
+            assert!(crate::config::issuer_is_https(issuer), "{issuer:?}");
+            let state = state_for_hsts(issuer, false, "", None);
+            assert!(state.secure_cookies(), "Secure cookie: {issuer:?}");
+            let res = get_from(&state, "203.0.113.9:4000", "/healthz", &[]).await;
+            assert!(hsts_of(&res).is_some(), "HSTS: {issuer:?}");
+        }
+        for issuer in refused {
+            assert!(!crate::config::issuer_is_https(issuer), "{issuer:?}");
+            let state = state_for_hsts(issuer, false, "", None);
+            assert!(!state.secure_cookies(), "no Secure cookie: {issuer:?}");
+            let res = get_from(&state, "203.0.113.9:4000", "/healthz", &[]).await;
+            assert_eq!(hsts_of(&res), None, "no HSTS: {issuer:?}");
+        }
+    }
     // ---- #103: refuse passwords over 72 bytes (bcrypt truncation) ----
 
     const TOO_LONG_COPY: &str =

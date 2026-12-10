@@ -51,6 +51,7 @@ impl Config {
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
         assert_boot_secrets(&demo_password, &demo_client_secret, dev)?;
         drop((demo_password, demo_client_secret));
+        assert_issuer_scheme(&issuer, dev)?;
 
         Ok(Self {
             port,
@@ -61,6 +62,54 @@ impl Config {
             hsts_max_age,
         })
     }
+}
+
+/// True when ISSUER is exactly `https://` followed by a non-empty host, with
+/// no surrounding or inner whitespace and a lowercase scheme (#106).
+///
+/// The raw ISSUER is also the `iss` claim and the discovery issuer, so it is
+/// never normalized. The boot check, `Secure` cookies and HSTS all use this
+/// one test, so they cannot disagree about what counts as https.
+pub fn issuer_is_https(issuer: &str) -> bool {
+    let Some(rest) = issuer.strip_prefix("https://") else {
+        return false;
+    };
+    if issuer.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}
+
+impl Config {
+    /// See [`issuer_is_https`].
+    pub fn issuer_is_https(&self) -> bool {
+        issuer_is_https(&self.issuer)
+    }
+}
+
+/// Outside development, ISSUER must be an exact lowercase `https://` URL with
+/// a host (#106). An `http://` ISSUER drops the `Secure` flag on cookies and
+/// turns off HSTS, so a typo in production would quietly downgrade every
+/// session. There is no override; development (`KEYSTONE_DEV=1` or `true`)
+/// still allows `http://localhost` and `http://127.0.0.1`. The message does
+/// not echo the ISSUER value.
+fn assert_issuer_scheme(issuer: &str, dev: bool) -> Result<(), SecurityError> {
+    if dev || issuer_is_https(issuer) {
+        return Ok(());
+    }
+    Err(SecurityError::new(
+        "ISSUER must be an https:// URL with a host, lowercase scheme and no surrounding \
+         whitespace, outside development: a plain-http ISSUER drops Secure cookies and HSTS. \
+         Set ISSUER=https://<your-idp-host>, or for a local lab run `cp .env.example .env` \
+         (sets KEYSTONE_DEV=1).",
+    ))
 }
 
 /// Development is opt-in: only the exact values `1` and `true` enable it.
@@ -193,5 +242,49 @@ mod tests {
         assert!(!debug.to_ascii_lowercase().contains("password"));
         assert!(!debug.to_ascii_lowercase().contains("secret"));
         assert_eq!(cfg.issuer, "http://localhost:3000");
+    }
+
+    #[test]
+    fn production_requires_an_https_issuer() {
+        for issuer in [
+            "http://example.com",
+            "HTTP://example.com",
+            "Http://localhost:3000",
+            "http://localhost:3000",
+            "ftp://example.com",
+            "example.com",
+            "",
+            // Not exact lowercase, or padded.
+            "HTTPS://idp.example.com",
+            "Https://idp.example.com",
+            " https://idp.example.com",
+            "https://idp.example.com ",
+            "https://idp.example.com\n",
+            // No host.
+            "https://",
+            "https:///path",
+            "https://:8443",
+            "https://idp.example .com",
+        ] {
+            assert!(assert_issuer_scheme(issuer, false).is_err(), "{issuer:?}");
+            assert!(!issuer_is_https(issuer), "{issuer:?}");
+        }
+        for issuer in [
+            "https://idp.example.com",
+            "https://idp.example.com/",
+            "https://localhost:3443",
+            "https://[::1]:3443",
+        ] {
+            assert!(assert_issuer_scheme(issuer, false).is_ok(), "{issuer:?}");
+            assert!(issuer_is_https(issuer), "{issuer:?}");
+        }
+        // Development still allows loopback http.
+        for issuer in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "HTTP://localhost",
+        ] {
+            assert!(assert_issuer_scheme(issuer, true).is_ok(), "{issuer:?}");
+        }
     }
 }

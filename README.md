@@ -27,6 +27,9 @@ Compose publishes **loopback only**: `127.0.0.1:3000` (IdP) and `127.0.0.1:8080`
 cp .env.example .env && docker compose up --build
 ```
 
+The bare `docker-compose.yml` defaults to production and expects TLS: use the
+TLS overlay, or the `.env` quick start above for a local lab.
+
 Then open the demo app at http://localhost:8080/ and click **Log in**.
 
 **First run.** With no users yet, the IdP sends you to a **Set up Keystone**
@@ -59,6 +62,14 @@ enables the local lab. Unset, empty, `0`, `false`, or any other value means
 production. `.env.example` explicitly opts into the loopback lab and its
 `local-demo-secret`; base Compose has **no client-secret fallback** and defaults
 to production. Do not copy the lab `.env` to a deployment.
+
+Outside development, `ISSUER` must start with an exact lowercase `https://`
+followed by a non-empty host, with no surrounding or inner whitespace, or the
+IdP refuses to boot (#106): a plain-http `ISSUER` drops `Secure` cookies and HSTS. Dev mode
+still allows `http://localhost` and `http://127.0.0.1`. The default
+`docker-compose.yml` is production with `ISSUER=http://localhost:3000`, so for
+the loopback lab copy `.env.example` (which sets `KEYSTONE_DEV=1`); for a real
+deployment use the TLS overlay.
 
 For production, remove the dev flag and supply `DEMO_CLIENT_SECRET` (also wired
 to the demo app's `CLIENT_SECRET`). Generate it with `openssl rand -hex 32` and

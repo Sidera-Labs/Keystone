@@ -33,13 +33,7 @@ pub fn app(state: AppState) -> Router {
 /// never decide it) and not in development. `KEYSTONE_HSTS_MAX_AGE=0`
 /// disables it, for example when the proxy already sends HSTS.
 pub fn hsts_value(config: &Config) -> Option<HeaderValue> {
-    if config.dev
-        || !config
-            .issuer
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("https:")
-    {
+    if config.dev || !config.issuer_is_https() {
         return None;
     }
     let max_age = config.hsts_max_age.unwrap_or(DEFAULT_HSTS_MAX_AGE);
