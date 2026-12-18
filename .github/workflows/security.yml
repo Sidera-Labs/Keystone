@@ -25,8 +25,8 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD:/src:ro" \
-            ghcr.io/gitleaks/gitleaks:v8.30.1 \
-            detect --source /src --verbose --redact --exit-code 1
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --no-banner --redact --exit-code 1 -c /src/.gitleaks.toml /src
 
   npm-audit:
     name: js (demo-app)
@@ -58,3 +58,40 @@ jobs:
       - name: cargo audit (RustSec advisories)
         working-directory: idp-rs
         run: cargo audit --deny warnings
+
+  # cargo-deny (#107): licenses on an explicit MIT-compatible allowlist,
+  # advisories and yanked crates denied, duplicate versions warned, crates.io
+  # as the only source. Config: idp-rs/deny.toml.
+  cargo-deny:
+    name: rust licenses and advisories (cargo-deny)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: idp-rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny
+      - name: cargo deny check
+        run: cargo deny --locked check
+
+  # SAST (#107): Semgrep registry rulesets for Rust, JavaScript, GitHub
+  # Actions and Dockerfiles. WARNING and ERROR findings fail the job; INFO
+  # findings (the rust `args` rule on the CLI subcommand checks in main.rs)
+  # are reported but do not. The rulesets are fetched
+  # from the Semgrep registry at run time.
+  semgrep:
+    name: sast (semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Semgrep
+        run: |
+          docker run --rm \
+            -v "$PWD:/src:ro" -w /src \
+            -e SEMGREP_SEND_METRICS=off \
+            semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
+            semgrep scan --config p/rust --config p/javascript \
+            --config p/github-actions --config p/dockerfile \
+            --metrics=off --error --severity WARNING --severity ERROR .

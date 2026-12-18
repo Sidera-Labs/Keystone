@@ -1,16 +1,39 @@
-title = "Keystone"
+# gitleaks configuration (#107).
+#
+# Extends the default rules. Each allowlist below is attached to a specific
+# rule with targetRules, and uses condition = "AND", so a finding is allowed
+# only when BOTH its path and the exact fixture value match. Any other secret
+# in these files is still reported.
+#
+# targetRules matters: a GLOBAL allowlist that names a path makes gitleaks skip
+# the whole file before scanning it (sources/common.go shouldSkipPath ignores
+# condition), which would hide every secret in that file.
+#
+# 1. The dummy client secret (same value) in the negative-boot and compose
+#    production check scripts (rule generic-api-key).
+# 2. local-demo-secret, the documented loopback-lab client secret that older
+#    README examples in the git history used in curl -u (rule curl-auth-user).
+#    The match there ends with a closing quote, so the regex allows only the
+#    exact value followed by non-secret characters.
 
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Shipped local-dev placeholders, not live credentials"
-regexes = [
-    '''local-demo-secret''',
-    '''test-password-ok''',
-    '''correct-horse-lab-only''',
-]
+[[allowlists]]
+description = "Test fixture: dummy client secret in the two check scripts (#107)"
+targetRules = ["generic-api-key"]
+condition = "AND"
 paths = [
-    '''(^|/)\.gitleaks\.toml$''',
-    '''(^|/)\.env\.example$''',
+  '''(^|/)idp-rs/scripts/negative-boot\.sh$''',
+  '''(^|/)scripts/check-compose-production\.py$''',
 ]
+regexTarget = "secret"
+regexes = ['''^0123456789abcdef0123456789abcdef$''']
+
+[[allowlists]]
+description = "Documented loopback-lab client secret in README history (#107)"
+targetRules = ["curl-auth-user"]
+condition = "AND"
+paths = ['''(^|/)README\.md$''']
+regexTarget = "match"
+regexes = ['''(?:^|[^A-Za-z0-9-]|:-)local-demo-secret(?:["'}\\ ])*$''']

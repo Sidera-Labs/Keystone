@@ -4,6 +4,37 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### CI hardening: cargo-deny, semgrep and gitleaks (#107, part B)
+
+- New `idp-rs/deny.toml` for cargo-deny: licenses limited to an explicit
+  allowlist of permissive licenses compatible with MIT (MIT, Apache-2.0,
+  Apache-2.0 WITH LLVM-exception, BSD-3-Clause, 0BSD, Zlib, Unicode-3.0,
+  Unlicense, BSL-1.0); advisories deny, with yanked crates denied; `bans`
+  warns on duplicate versions and denies wildcard requirements; `sources`
+  allows crates.io only. `security.yml` gets a `cargo-deny` job that runs
+  `cargo deny --locked check`.
+- New `semgrep` job in `security.yml`: the Semgrep registry rulesets for Rust,
+  JavaScript, GitHub Actions and Dockerfiles, run from the
+  `semgrep/semgrep:1.189.0` image pinned by digest. WARNING and ERROR findings
+  fail the job. The three INFO findings from the rust `args` rule (the CLI
+  subcommand checks in `main.rs`, not a security decision) are reported but
+  do not fail it.
+- The existing `gitleaks` job now uses the image pinned by digest and the new
+  `.gitleaks.toml`. That config adds two narrow allowlists, both for known
+  test fixtures and documented lab defaults. Each is attached to one rule
+  with `targetRules` and uses `condition = "AND"`, so a finding is allowed
+  only when both its path and the exact fixture value match:
+  - the dummy client secret in `idp-rs/scripts/negative-boot.sh` and
+    `scripts/check-compose-production.py` (rule `generic-api-key`);
+  - `local-demo-secret`, the documented loopback-lab client secret that older
+    README examples in the git history used in `curl -u` (rule
+    `curl-auth-user`).
+  Any other secret in these files is still reported. The allowlists use
+  `targetRules` because a global allowlist that names a path makes gitleaks
+  skip the whole file before scanning it.
+- All new `uses:` are SHA-pinned, and the jobs run with the workflow's
+  top-level `contents: read`.
+
 ### CI hardening: SHA-pinned actions, least-privilege permissions, CODEOWNERS (#107, part A)
 
 - Every `uses:` in `.github/workflows/test.yml` and `security.yml` is pinned
