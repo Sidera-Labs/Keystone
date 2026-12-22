@@ -3345,4 +3345,144 @@ mod parity_tests {
             Ok("keystone-demo".into())
         );
     }
+
+    #[tokio::test]
+    async fn online_backup_restores_into_fresh_instance_with_login_and_old_token_verify() {
+        use crate::backup_cli::{backup_data_dir, restore_data_dir};
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Boot instance A on disk (SQLite WAL mode) with alice.
+        let dir_a = tempfile::tempdir().unwrap();
+        let data_a = dir_a.path().join("data");
+        let users_a = data_a.join("users.json");
+        std::fs::create_dir_all(&data_a).unwrap();
+        let hash = bcrypt::hash(PASSWORD, 4).unwrap();
+        let users_json = serde_json::json!([{
+            "id": "usr_alice",
+            "username": "alice",
+            "email": "alice@example.com",
+            "email_verified": true,
+            "name": "Alice Example",
+            "password_hash": hash
+        }]);
+        std::fs::write(&users_a, serde_json::to_string_pretty(&users_json).unwrap()).unwrap();
+
+        let keys_a = crate::keys::load_key_material(&data_a).unwrap();
+        let store_a = StateDb::open(&data_a.join("keystone.db")).unwrap();
+        let user_store_a = crate::users::load_users(&users_a, "").unwrap();
+        let state_a = Arc::new(
+            OidcRuntime::new(
+                test_state().config.clone(),
+                keys_a,
+                user_store_a,
+                test_state().client.clone(),
+                store_a,
+            )
+            .unwrap(),
+        );
+
+        // Sign in on instance A and mint an access token + ID token.
+        let mut browser_a = Browser::new(&state_a);
+        let cb_a = browser_a.sign_in().await;
+        let code_a = code_from(&cb_a);
+        let tok_res = crate::app(state_a.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header("authorization", basic("ci-test-client-secret"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={code_a}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json = body_json(tok_res).await;
+        let old_access_token = tok_json["access_token"].as_str().unwrap().to_string();
+        let old_id_token = tok_json["id_token"].as_str().unwrap().to_string();
+
+        // 2. Take an online backup while state_a is still open and live.
+        let backup_dir = dir_a.path().join("backup-snapshot");
+        let manifest = backup_data_dir(&data_a, &users_a, &backup_dir).unwrap();
+        assert_eq!(manifest.schema_version, crate::oidc::store::SCHEMA_VERSION);
+        for name in [
+            "keystone.db",
+            "jwks.json",
+            "cookie-keys.txt",
+            "throttle-key.txt",
+            "users.json",
+        ] {
+            assert!(manifest.files.iter().any(|f| f == name), "missing {name}");
+            let mode = std::fs::metadata(backup_dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "backup {name} mode={mode:#o}");
+        }
+
+        // 3. Restore into a completely fresh directory (simulating a fresh container).
+        let dir_b = tempfile::tempdir().unwrap();
+        let data_b = dir_b.path().join("data");
+        let users_b = data_b.join("users.json");
+        restore_data_dir(&backup_dir, &data_b, &users_b, false).unwrap();
+        for name in [
+            "keystone.db",
+            "jwks.json",
+            "cookie-keys.txt",
+            "throttle-key.txt",
+            "users.json",
+        ] {
+            let mode = std::fs::metadata(data_b.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "restored {name} mode={mode:#o}");
+        }
+
+        // 4. Boot fresh instance B from restored data.
+        let keys_b = crate::keys::load_key_material(&data_b).unwrap();
+        let store_b = StateDb::open(&data_b.join("keystone.db")).unwrap();
+        let user_store_b = crate::users::load_users(&users_b, "").unwrap();
+        let state_b = Arc::new(
+            OidcRuntime::new(
+                test_state().config.clone(),
+                keys_b,
+                user_store_b,
+                test_state().client.clone(),
+                store_b,
+            )
+            .unwrap(),
+        );
+
+        // 5a. Old ID token from instance A verifies against instance B's /jwks.
+        let jwks_res = crate::app(state_b.clone())
+            .oneshot(Request::builder().uri("/jwks").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let jwks_b = body_json(jwks_res).await;
+        let jwk =
+            josekit::jwk::Jwk::from_bytes(serde_json::to_vec(&jwks_b["keys"][0]).unwrap()).unwrap();
+        let verifier = josekit::jws::RS256.verifier_from_jwk(&jwk).unwrap();
+        let (payload, _) = josekit::jwt::decode_with_verifier(&old_id_token, &verifier).unwrap();
+        assert_eq!(payload.subject(), Some("usr_alice"));
+
+        // 5b. Old access token still works at /me on instance B.
+        let mut browser_b = Browser::new(&state_b);
+        assert_eq!(
+            browser_b.userinfo_status(&old_access_token).await,
+            StatusCode::OK
+        );
+
+        // 5c. Existing user alice can log in fresh on instance B.
+        let cb_b = browser_b.sign_in().await;
+        assert!(
+            cb_b.contains("code="),
+            "expected login callback with code, got {cb_b}"
+        );
+    }
 }

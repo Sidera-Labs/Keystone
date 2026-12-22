@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod auth_rate;
+pub mod backup_cli;
 pub mod config;
 pub mod cookies;
 pub mod csrf;
