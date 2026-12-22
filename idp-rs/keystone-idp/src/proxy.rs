@@ -197,14 +197,10 @@ impl TrustedProxies {
             .map(Cidr::parse)
             .collect::<Result<Vec<_>, _>>()?;
         if covers_all_ipv4(&cidrs) {
-            return Err(
-                "allowlist covers every IPv4 address; list only the reverse proxy".into(),
-            );
+            return Err("allowlist covers every IPv4 address; list only the reverse proxy".into());
         }
         if covers_all_ipv6(&cidrs) {
-            return Err(
-                "allowlist covers every IPv6 address; list only the reverse proxy".into(),
-            );
+            return Err("allowlist covers every IPv6 address; list only the reverse proxy".into());
         }
         Ok(Self(cidrs))
     }
