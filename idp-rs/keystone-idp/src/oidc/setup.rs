@@ -23,6 +23,7 @@ use serde::Deserialize;
 use super::interaction::html;
 use super::session::append_cookie;
 use super::state::AppState;
+use crate::audit::{self, AuditEvent, AuditEventKind, AuditOutcome};
 use crate::csrf::{csrf_cookie_at, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
 use crate::user_cli::{add_user, read_users_file, write_users_file, Flags};
 use crate::users::load_users;
@@ -159,6 +160,12 @@ pub async fn post_setup(
     let keys = vec![format!("setup:{ip}")];
     let checked = state.throttle_check(&keys);
     if let Err(retry_after) = checked {
+        audit::emit(
+            AuditEvent::new(AuditEventKind::SetupThrottled, AuditOutcome::Denied)
+                .ip(ip.to_string())
+                .reason("throttled")
+                .retry_after_secs(retry_after),
+        );
         let mut res = retry(
             StatusCode::TOO_MANY_REQUESTS,
             &format!(
@@ -171,7 +178,21 @@ pub async fn post_setup(
         return res;
     }
     if !state.setup_code_matches(&form.setup_code) {
-        state.throttle_record_failure(&keys);
+        let locked_secs = state.throttle_record_failure(&keys);
+        audit::emit(
+            AuditEvent::new(AuditEventKind::SetupFailed, AuditOutcome::Failure)
+                .ip(ip.to_string())
+                .reason("invalid_setup_code"),
+        );
+        if let Some(secs) = locked_secs {
+            audit::emit(
+                AuditEvent::new(AuditEventKind::LoginLockout, AuditOutcome::Denied)
+                    .ip(ip.to_string())
+                    .source("setup")
+                    .reason("setup_code_lockout")
+                    .retry_after_secs(secs),
+            );
+        }
         return retry(
             StatusCode::UNAUTHORIZED,
             "That setup code is not right. Copy it from the IdP's log.",
@@ -224,6 +245,17 @@ pub async fn post_setup(
         Ok(Ok(store)) => {
             state.finish_setup(store);
             state.throttle_reset(&keys);
+            audit::emit(
+                AuditEvent::new(AuditEventKind::UserCreated, AuditOutcome::Success)
+                    .actor(form.username.trim())
+                    .ip(ip.to_string())
+                    .source("setup"),
+            );
+            audit::emit(
+                AuditEvent::new(AuditEventKind::SetupCompleted, AuditOutcome::Success)
+                    .actor(form.username.trim())
+                    .ip(ip.to_string()),
+            );
             tracing::info!(username = %form.username, "first admin created; setup closed");
         }
         other => {

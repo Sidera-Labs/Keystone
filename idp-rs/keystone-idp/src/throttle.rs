@@ -196,7 +196,16 @@ impl Throttle {
     /// Release a slot taken by [`Throttle::begin`] and record the outcome.
     /// A store error is already logged; on a failure it leaves the next
     /// `begin` to fail closed.
-    pub fn finish(&mut self, db: &StateDb, keys: &[String], now: u64, succeeded: bool) {
+    /// Release a slot taken by [`Throttle::begin`] and record the outcome.
+    /// Returns `Some(lockout_secs)` when this failure triggered a new lockout
+    /// or backoff cooldown on at least one key.
+    pub fn finish(
+        &mut self,
+        db: &StateDb,
+        keys: &[String],
+        now: u64,
+        succeeded: bool,
+    ) -> Option<u64> {
         for hk in self.storage_keys(keys) {
             if let Some(n) = self.in_flight.get_mut(&hk) {
                 *n -= 1;
@@ -205,11 +214,12 @@ impl Throttle {
                 }
             }
         }
-        let _ = if succeeded {
-            self.reset(db, keys, now)
+        if succeeded {
+            let _ = self.reset(db, keys, now);
+            None
         } else {
-            self.record_failure(db, keys, now)
-        };
+            self.record_failure(db, keys, now).ok().flatten()
+        }
     }
 
     /// `Ok(())` when allowed, else `Err(retry_after_secs)`. An unreadable
@@ -223,7 +233,12 @@ impl Throttle {
 
     /// Count one failure against every key, in one transaction. If it cannot
     /// be saved, refuse every attempt for [`STORE_RETRY_SECS`] (fail closed).
-    pub fn record_failure(&mut self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+    pub fn record_failure(
+        &mut self,
+        db: &StateDb,
+        keys: &[String],
+        now: u64,
+    ) -> StoreResult<Option<u64>> {
         let saved = self.save_failure(db, keys, now);
         if saved.is_err() {
             self.store_failed(now);
@@ -231,10 +246,11 @@ impl Throttle {
         saved
     }
 
-    fn save_failure(&self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+    fn save_failure(&self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<Option<u64>> {
         let hashed = self.storage_keys(keys);
         db.atomic(|db| {
             let rows = db.throttle_rows(&hashed)?;
+            let mut max_lock_secs: Option<u64> = None;
             for ((key, hk), row) in keys.iter().zip(&hashed).zip(rows) {
                 let mut entry = row.unwrap_or(ThrottleRow {
                     failures: 0,
@@ -249,10 +265,11 @@ impl Throttle {
                 entry.failures = entry.failures.saturating_add(1);
                 entry.updated_at = now;
                 if entry.failures >= self.max_failures {
-                    match key_kind(key) {
+                    let delay_ms = match key_kind(key) {
                         KeyKind::HardLock => {
                             entry.locked_until = Some(now + self.lockout_ms);
                             entry.failures = 0;
+                            self.lockout_ms
                         }
                         KeyKind::Backoff => {
                             let exp = (entry.failures - self.max_failures).min(20);
@@ -260,8 +277,11 @@ impl Throttle {
                                 .saturating_mul(1u64 << exp)
                                 .min(self.lockout_ms);
                             entry.locked_until = Some(now + delay);
+                            delay
                         }
-                    }
+                    };
+                    let secs = delay_ms.div_ceil(1000).max(1);
+                    max_lock_secs = Some(max_lock_secs.map_or(secs, |cur| cur.max(secs)));
                 }
                 if row.is_none() {
                     // Make room by evicting unlocked rows only. If only live
@@ -277,7 +297,8 @@ impl Throttle {
                 }
                 db.throttle_put(hk, entry)?;
             }
-            self.prune(db, now).map(drop)
+            self.prune(db, now)?;
+            Ok(max_lock_secs)
         })
     }
 

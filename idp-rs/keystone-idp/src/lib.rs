@@ -1,5 +1,6 @@
 //! Keystone IdP — Rust strangler crate.
 
+pub mod audit;
 pub mod auth_rate;
 pub mod config;
 pub mod cookies;

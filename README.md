@@ -390,6 +390,7 @@ scripts/             curl OIDC walkthrough, demo-app end-to-end, login-throttle 
 docker-compose.yml       IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 docker-compose.tls.yml   Optional Caddy TLS overlay (3443 / 8443)
 Caddyfile                Reverse proxy config for that overlay
+docs/audit-events.md     Structured JSON audit event schema and lockout alert rules
 docs/deploy-tls.md       Real-domain TLS, proxy trust, and production ISSUER
 ```
 

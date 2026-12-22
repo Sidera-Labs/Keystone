@@ -18,6 +18,7 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
+use crate::audit::{self, AuditEvent, AuditEventKind, AuditOutcome};
 use crate::security::is_denied_password;
 use crate::users::users_file_path;
 
@@ -77,6 +78,11 @@ fn dispatch(args: &[String], path: &Path) -> Result<Option<String>, CliError> {
             let password = read_password(&format!("Password for {name}"))?;
             let users = add_user(users, &name, &password, &flags)?;
             write_users_file(path, &users)?;
+            audit::emit_cli(
+                AuditEvent::new(AuditEventKind::UserCreated, AuditOutcome::Success)
+                    .actor(&name)
+                    .source("cli"),
+            );
             Ok(Some(format!("Added {name}.")))
         }
         Some("passwd") => {
@@ -86,12 +92,22 @@ fn dispatch(args: &[String], path: &Path) -> Result<Option<String>, CliError> {
             let password = read_password(&format!("New password for {name}"))?;
             let users = set_password(users, &name, &password)?;
             write_users_file(path, &users)?;
+            audit::emit_cli(
+                AuditEvent::new(AuditEventKind::UserPasswordChanged, AuditOutcome::Success)
+                    .actor(&name)
+                    .source("cli"),
+            );
             Ok(Some(format!("Updated the password for {name}.")))
         }
         Some("remove") => {
             let name = need_name()?;
             let users = remove_user(read_users_file(path)?, &name)?;
             write_users_file(path, &users)?;
+            audit::emit_cli(
+                AuditEvent::new(AuditEventKind::UserRemoved, AuditOutcome::Success)
+                    .actor(&name)
+                    .source("cli"),
+            );
             Ok(Some(format!("Removed {name}.")))
         }
         _ => Err(CliError::Usage),
