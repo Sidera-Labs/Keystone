@@ -5,6 +5,7 @@ mod auth_bounds;
 mod discovery;
 mod interaction;
 mod logout;
+mod mfa_routes;
 mod pkce;
 mod routes;
 mod session;
@@ -3413,6 +3414,7 @@ mod parity_tests {
             "jwks.json",
             "cookie-keys.txt",
             "throttle-key.txt",
+            "mfa-key.txt",
             "users.json",
         ] {
             assert!(manifest.files.iter().any(|f| f == name), "missing {name}");
@@ -3434,6 +3436,7 @@ mod parity_tests {
             "jwks.json",
             "cookie-keys.txt",
             "throttle-key.txt",
+            "mfa-key.txt",
             "users.json",
         ] {
             let mode = std::fs::metadata(data_b.join(name))
@@ -3483,6 +3486,368 @@ mod parity_tests {
         assert!(
             cb_b.contains("code="),
             "expected login callback with code, got {cb_b}"
+        );
+    }
+
+    // --- MFA (TOTP + recovery codes + OIDC amr/acr + WCAG 2.2 AA, #2) ---
+
+    fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
+        let s = haystack.find(start)? + start.len();
+        let rest = &haystack[s..];
+        let e = rest.find(end)?;
+        Some(&rest[..e])
+    }
+
+    fn hidden_val(html: &str, name: &str) -> Option<String> {
+        let marker = format!(r#"name="{name}" value=""#);
+        let start = html.find(&marker)? + marker.len();
+        Some(html[start..].split('"').next()?.to_string())
+    }
+
+    fn decode_jwt_payload(jwt: &str) -> Value {
+        let part = jwt.split('.').nth(1).expect("jwt payload part");
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(part)
+            .expect("base64url decode");
+        serde_json::from_slice(&bytes).expect("json payload")
+    }
+
+    #[tokio::test]
+    async fn totp_enroll_login_replay_recovery_and_disable_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(
+            dir.path(),
+            StateDb::open(&dir.path().join("keystone.db")).unwrap(),
+        );
+        let db_path = dir.path().join("keystone.db");
+        let mut browser = Browser::new(&state);
+
+        // 1. Direct account sign-in (/account/login -> /account/mfa)
+        let res = browser.get("/account/login").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let csrf = csrf_from(&body_text(res).await);
+        let res = browser
+            .post_form(
+                "/account/login",
+                &format!("csrf_token={csrf}&username=alice&password={PASSWORD}"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "/account/mfa");
+
+        // 2. Step 1 of 3: /account/mfa shows setup button, no-store, strict CSP
+        let res = browser.get("/account/mfa").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let csp = res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            csp.contains("script-src 'self'"),
+            "strict script-src: {csp}"
+        );
+        assert!(
+            !csp.contains("script-src 'unsafe-inline'"),
+            "no unsafe-inline script: {csp}"
+        );
+        let body = body_text(res).await;
+        assert!(body.contains("Step 1 of 3"));
+        assert!(body.contains("Set up authenticator app"));
+        assert!(body.contains("Cancel and sign out"));
+        let csrf = csrf_from(&body);
+
+        // 3. Start enrollment -> Step 2 of 3 (QR + manual secret + otpauth://)
+        let res = browser
+            .post_form("/account/mfa/totp/start", &format!("csrf_token={csrf}"))
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let setup_loc = location(&res);
+        assert!(setup_loc.starts_with("/account/mfa/totp/setup?id="));
+
+        let res = browser.get(&setup_loc).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(body.contains("Step 2 of 3"));
+        assert!(body.contains(r#"alt="QR code for your authenticator app""#));
+        assert!(body.contains("data:image/svg+xml;base64,"));
+        assert!(body.contains("otpauth://totp/"));
+        assert!(body.contains(r#"autocomplete="one-time-code""#));
+        let csrf = csrf_from(&body);
+        let enrollment_id = hidden_val(&body, "enrollment_id").unwrap();
+        let raw_b32 = extract_between(&body, r#"data-copy-value=""#, r#"""#)
+            .expect("base32 secret in data-copy-value")
+            .to_string();
+        let secret_bytes = crate::mfa::base32_decode(&raw_b32).unwrap();
+
+        let now_secs = crate::keys::now_unix_secs();
+        let step_prev = (now_secs / 30) as i64 - 1;
+        let step_curr = (now_secs / 30) as i64;
+        let step_next = (now_secs / 30) as i64 + 1;
+        let enroll_code = crate::mfa::totp_code_at(&secret_bytes, step_prev).unwrap();
+
+        // Wrong code fails with WCAG error markup
+        let res = browser
+            .post_form(
+                "/account/mfa/totp/verify",
+                &format!("csrf_token={csrf}&enrollment_id={enrollment_id}&code=000000"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let err_body = body_text(res).await;
+        assert!(err_body.contains(r#"aria-invalid="true""#));
+        assert!(err_body.contains(r#"aria-describedby="code-error""#));
+        assert!(err_body.contains(r#"role="alert""#));
+        let csrf = csrf_from(&err_body);
+
+        // Valid enrollment code (with space inserted to verify space stripping)
+        let spaced_enroll = format!("{} {}", &enroll_code[..3], &enroll_code[3..]);
+        let res = browser
+            .post_form(
+                "/account/mfa/totp/verify",
+                &format!(
+                    "csrf_token={csrf}&enrollment_id={enrollment_id}&code={}",
+                    crate::views::percent_encode(&spaced_enroll)
+                ),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let rec_loc = location(&res);
+        assert!(rec_loc.starts_with("/account/mfa/recovery?id="));
+
+        // 4. Step 3 of 3: Recovery codes displayed once
+        let res = browser.get(&rec_loc).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let rec_body = body_text(res).await;
+        assert!(rec_body.contains("Step 3 of 3"));
+        assert!(rec_body.contains("Download as .txt"));
+        assert!(rec_body.contains("Copy all"));
+        assert!(rec_body.contains("I saved these codes"));
+        let csrf = csrf_from(&rec_body);
+        let view_id = hidden_val(&rec_body, "view_id").unwrap();
+        let recovery_codes: Vec<String> = rec_body
+            .split("<li>")
+            .skip(1)
+            .filter_map(|chunk| chunk.split("</li>").next().map(str::to_string))
+            .collect();
+        assert_eq!(recovery_codes.len(), 10);
+
+        // Confirm saved checkbox consumes one-time view
+        let res = browser
+            .post_form(
+                "/account/mfa/recovery/confirm",
+                &format!("csrf_token={csrf}&view_id={view_id}&saved=1"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(body_text(res)
+            .await
+            .contains("Two-step verification is on."));
+
+        // No plaintext TOTP seed or recovery codes anywhere in SQLite!
+        let db_raw = std::fs::read(&db_path).unwrap();
+        let db_lossy = String::from_utf8_lossy(&db_raw);
+        assert!(
+            !db_lossy.contains(&raw_b32),
+            "plaintext base32 TOTP secret must never appear in keystone.db"
+        );
+        for rc in &recovery_codes {
+            assert!(
+                !db_lossy.contains(rc.as_str()),
+                "plaintext recovery code must never appear in keystone.db"
+            );
+        }
+
+        // 5. Fresh browser OIDC login with TOTP enabled
+        let mut oidc_browser = Browser::new(&state);
+        let uid = oidc_browser.start(AUTH).await;
+        let csrf = oidc_browser.login_page(&uid).await;
+        let res = oidc_browser.submit(&uid, &csrf, "alice", PASSWORD).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let mfa_loc = location(&res);
+        assert_eq!(mfa_loc, format!("/interaction/{uid}/mfa"));
+        assert!(
+            !oidc_browser.jar.contains_key("ks_session"),
+            "no session cookie before MFA completes"
+        );
+
+        let res = oidc_browser.get(&mfa_loc).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mfa_body = body_text(res).await;
+        assert!(mfa_body.contains("Two-step verification"));
+        assert!(mfa_body.contains(r#"autocomplete="one-time-code""#));
+        assert!(mfa_body.contains("Use a recovery code instead"));
+        let csrf = csrf_from(&mfa_body);
+
+        // Replaying the enrollment code (step_prev) must be rejected!
+        let res = oidc_browser
+            .post_form(
+                &mfa_loc,
+                &format!("csrf_token={csrf}&mode=totp&code={enroll_code}"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let csrf = csrf_from(&body_text(res).await);
+
+        // Valid current-step code succeeds and issues ID token with amr/acr
+        let curr_code = crate::mfa::totp_code_at(&secret_bytes, step_curr).unwrap();
+        let res = oidc_browser
+            .post_form(
+                &mfa_loc,
+                &format!("csrf_token={csrf}&mode=totp&code={curr_code}"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let cb = location(&res);
+        assert!(cb.starts_with("http://localhost:8080/callback?code="));
+        let auth_code = extract_between(&cb, "code=", "&").unwrap();
+
+        let app = crate::http::app(state.clone());
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode("keystone-demo:ci-test-client-secret");
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={auth_code}&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json = body_json(tok_res).await;
+        let id_claims = decode_jwt_payload(tok_json["id_token"].as_str().unwrap());
+        assert_eq!(id_claims["amr"], serde_json::json!(["pwd", "otp", "mfa"]));
+        assert_eq!(id_claims["acr"], serde_json::json!("urn:keystone:acr:mfa"));
+
+        // 6. Single-use recovery code works once via HTTP challenge, then fails on reuse
+        let mut rec_browser = Browser::new(&state);
+        let uid2 = rec_browser.start(AUTH).await;
+        let csrf2 = rec_browser.login_page(&uid2).await;
+        let res = rec_browser.submit(&uid2, &csrf2, "alice", PASSWORD).await;
+        let mfa_loc2 = location(&res);
+        let res = rec_browser.get(&format!("{mfa_loc2}?mode=recovery")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let rec_page = body_text(res).await;
+        assert!(rec_page.contains(r#"autocomplete="off""#));
+        assert!(rec_page.contains("xxxx-xxxx"));
+        let csrf2 = csrf_from(&rec_page);
+
+        let res = rec_browser
+            .post_form(
+                &mfa_loc2,
+                &format!(
+                    "csrf_token={csrf2}&mode=recovery&code={}",
+                    recovery_codes[0]
+                ),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let cb2 = location(&res);
+        let auth_code2 = extract_between(&cb2, "code=", "&").unwrap();
+        let tok_res2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={auth_code2}&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tok_json2 = body_json(tok_res2).await;
+        let id_claims2 = decode_jwt_payload(tok_json2["id_token"].as_str().unwrap());
+        assert_eq!(id_claims2["amr"], serde_json::json!(["pwd", "mfa"]));
+        assert_eq!(id_claims2["acr"], serde_json::json!("urn:keystone:acr:mfa"));
+
+        // Reusing the exact same recovery code fails!
+        assert!(!state
+            .verify_recovery_code_for_user("usr_alice", &recovery_codes[0])
+            .unwrap());
+        assert_eq!(state.recovery_code_count("usr_alice").unwrap(), 9);
+
+        // 7. Disable MFA via HTTP with password + next-step TOTP code
+        let res = browser.get("/account/mfa/disable").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let dis_body = body_text(res).await;
+        assert!(dis_body.contains("Turn off two-step verification"));
+        let csrf = csrf_from(&dis_body);
+
+        let next_code = crate::mfa::totp_code_at(&secret_bytes, step_next).unwrap();
+        let res = browser
+            .post_form(
+                "/account/mfa/disable",
+                &format!("csrf_token={csrf}&password={PASSWORD}&code={next_code}"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&res), "/account/mfa");
+        assert!(!state.user_has_mfa("usr_alice").unwrap());
+        assert_eq!(state.recovery_code_count("usr_alice").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn mfa_verify_is_throttled_like_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(
+            dir.path(),
+            StateDb::open(&dir.path().join("keystone.db")).unwrap(),
+        );
+        let sess = state.replace_session(None, "usr_alice").unwrap();
+        let enroll = state.start_totp_enrollment(&sess.id, "usr_alice").unwrap();
+        let secret = state
+            .decrypt_totp_secret("usr_alice", &enroll.secret_enc)
+            .unwrap();
+        let step = (crate::keys::now_unix_secs() / 30) as i64 - 1;
+        let code = crate::mfa::totp_code_at(&secret, step).unwrap();
+        state
+            .complete_totp_enrollment(&sess.id, "usr_alice", &enroll.id, &code)
+            .unwrap()
+            .unwrap();
+
+        let mut browser = Browser::new(&state);
+        let uid = browser.start(AUTH).await;
+        let csrf = browser.login_page(&uid).await;
+        let res = browser.submit(&uid, &csrf, "alice", PASSWORD).await;
+        let mfa_loc = location(&res);
+
+        let res = browser.get(&mfa_loc).await;
+        let mut csrf = csrf_from(&body_text(res).await);
+        let mut got_429 = false;
+        for _ in 0..6 {
+            let res = browser
+                .post_form(
+                    &mfa_loc,
+                    &format!("csrf_token={csrf}&mode=totp&code=999999"),
+                )
+                .await;
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                assert!(res.headers().contains_key(header::RETRY_AFTER));
+                got_429 = true;
+                break;
+            }
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            csrf = csrf_from(&body_text(res).await);
+        }
+        assert!(
+            got_429,
+            "expected 429 Too Many Requests after 5 wrong TOTP codes"
         );
     }
 }

@@ -9,6 +9,7 @@ pub mod csrf;
 pub mod http;
 pub mod key_cli;
 pub mod keys;
+pub mod mfa;
 pub mod oidc;
 pub mod proxy;
 pub mod security;

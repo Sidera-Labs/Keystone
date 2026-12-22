@@ -96,6 +96,10 @@ pub struct Interaction {
     pub binding: String,
     /// Epoch milliseconds.
     pub expires_at: u64,
+    /// Set after password verification when the user has MFA enabled and must
+    /// complete `/interaction/{uid}/mfa` before a session/code is issued (#2).
+    #[serde(default)]
+    pub pending_account_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,6 +116,12 @@ pub struct AuthCode {
     pub code_challenge: String,
     /// IdP session the code was issued under; logout revokes by it.
     pub session_id: String,
+    /// Authentication Methods References (RFC 8176) from the authenticating session.
+    #[serde(default)]
+    pub amr: Vec<String>,
+    /// Authentication Context Class Reference when MFA was completed.
+    #[serde(default)]
+    pub acr: Option<String>,
     /// Epoch milliseconds.
     pub expires_at: u64,
 }
@@ -140,10 +150,49 @@ pub struct Session {
     pub last_active_at: u64,
     /// Pending RP-initiated logout awaiting confirmation.
     pub logout: Option<LogoutRequest>,
+    /// Authentication Methods References (RFC 8176) used to establish this session.
+    #[serde(default)]
+    pub amr: Vec<String>,
+    /// Authentication Context Class Reference when MFA was completed.
+    #[serde(default)]
+    pub acr: Option<String>,
+}
+
+/// Short-lived pending TOTP enrollment bound to an active session.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingTotpEnrollment {
+    pub id: String,
+    pub account_id: String,
+    pub session_id: String,
+    /// AES-256-GCM encrypted TOTP secret (never plaintext).
+    pub secret_enc: String,
+    pub expires_at: u64,
+}
+
+/// Short-lived one-time recovery-code display record bound to an active session.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingRecoveryView {
+    pub id: String,
+    pub account_id: String,
+    pub session_id: String,
+    /// AES-256-GCM encrypted JSON array of plaintext recovery codes.
+    pub codes_enc: String,
+    pub is_regeneration: bool,
+    pub expires_at: u64,
+}
+
+/// Short-lived pending MFA challenge for direct `/account/login` sign-in.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingAccountMfa {
+    pub id: String,
+    pub account_id: String,
+    pub binding: String,
+    pub expires_at: u64,
 }
 
 /// Result of looking up an IdP session by cookie value (#9).
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionLookup {
     /// No session cookie or unknown session id.
     None,
@@ -185,6 +234,8 @@ pub struct OidcRuntime {
     throttle: Mutex<Throttle>,
     /// Per-IP `/auth` rate limit, in memory (#105).
     auth_rate: Mutex<crate::auth_rate::AuthRateLimit>,
+    /// Per-install 32-byte key for encrypting TOTP secrets and hashing recovery codes (#2).
+    mfa_key: [u8; 32],
 }
 
 impl std::fmt::Debug for OidcRuntime {
@@ -246,6 +297,7 @@ impl OidcRuntime {
             store: Mutex::new(store),
             throttle: Mutex::new(throttle),
             auth_rate: Mutex::new(auth_rate),
+            mfa_key: keys.mfa_key,
         })
     }
 
@@ -581,6 +633,16 @@ impl OidcRuntime {
         previous: Option<&Session>,
         account_id: &str,
     ) -> StoreResult<Session> {
+        self.replace_session_with_auth(previous, account_id, vec!["pwd".to_string()], None)
+    }
+
+    pub fn replace_session_with_auth(
+        &self,
+        previous: Option<&Session>,
+        account_id: &str,
+        amr: Vec<String>,
+        acr: Option<String>,
+    ) -> StoreResult<Session> {
         let now = now_ms();
         let session = Session {
             id: random_token(),
@@ -588,6 +650,8 @@ impl OidcRuntime {
             expires_at: now + TTL_SESSION * 1000,
             last_active_at: now,
             logout: None,
+            amr,
+            acr,
         };
         let db = self.db();
         db.prune();
@@ -847,6 +911,17 @@ impl OidcRuntime {
         client_id: &str,
         nonce: Option<&str>,
     ) -> Result<String, String> {
+        self.mint_id_token_with_auth(account_id, client_id, nonce, &[], None)
+    }
+
+    pub fn mint_id_token_with_auth(
+        &self,
+        account_id: &str,
+        client_id: &str,
+        nonce: Option<&str>,
+        amr: &[String],
+        acr: Option<&str>,
+    ) -> Result<String, String> {
         let claims = self
             .user_claims(account_id)
             .ok_or_else(|| "unknown account".to_string())?;
@@ -884,6 +959,18 @@ impl OidcRuntime {
                 Some(JoseValue::Bool(claims.email_verified)),
             )
             .map_err(|e| e.to_string())?;
+        if !amr.is_empty() {
+            let amr_vals: Vec<JoseValue> =
+                amr.iter().map(|m| JoseValue::String(m.clone())).collect();
+            payload
+                .set_claim("amr", Some(JoseValue::Array(amr_vals)))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(acr_val) = acr {
+            payload
+                .set_claim("acr", Some(JoseValue::String(acr_val.to_string())))
+                .map_err(|e| e.to_string())?;
+        }
 
         let signing_jwk = {
             let guard = self.signing.read().expect("signing lock");
@@ -899,6 +986,207 @@ impl OidcRuntime {
             .signer_from_jwk(&signing_jwk)
             .map_err(|e| e.to_string())?;
         jwt::encode_with_signer(&payload, &header, &signer).map_err(|e| e.to_string())
+    }
+    // --- MFA (TOTP + recovery codes, #2) ---
+
+    pub fn user_has_mfa(&self, account_id: &str) -> StoreResult<bool> {
+        self.db().mfa_totp_is_enabled(account_id)
+    }
+
+    pub fn verify_totp_for_user(&self, account_id: &str, code: &str) -> StoreResult<bool> {
+        let db = self.db();
+        let Some((secret_enc, last_used_step)) = db.mfa_totp_get(account_id)? else {
+            return Ok(false);
+        };
+        let Ok(secret) = crate::mfa::decrypt_secret(&self.mfa_key, account_id, &secret_enc) else {
+            return Ok(false);
+        };
+        let Some(matched_step) =
+            crate::mfa::verify_totp_at(&secret, code, now_unix_secs(), last_used_step)
+        else {
+            return Ok(false);
+        };
+        db.mfa_totp_mark_step(account_id, matched_step)
+    }
+
+    pub fn verify_recovery_code_for_user(&self, account_id: &str, code: &str) -> StoreResult<bool> {
+        let hash = crate::mfa::hash_recovery_code(&self.mfa_key, account_id, code);
+        self.db().mfa_recovery_consume(account_id, &hash)
+    }
+
+    pub fn start_totp_enrollment(
+        &self,
+        session_id: &str,
+        account_id: &str,
+    ) -> StoreResult<PendingTotpEnrollment> {
+        let secret = crate::mfa::generate_totp_secret();
+        let secret_enc = crate::mfa::encrypt_secret(&self.mfa_key, account_id, &secret)
+            .map_err(super::store::StoreError)?;
+        let enrollment = PendingTotpEnrollment {
+            id: random_token(),
+            account_id: account_id.to_string(),
+            session_id: session_id.to_string(),
+            secret_enc,
+            expires_at: expires_in(600),
+        };
+        self.db().put(
+            Kind::MfaEnrollment,
+            &enrollment.id,
+            &enrollment,
+            Some(session_id),
+            None,
+            enrollment.expires_at,
+        )?;
+        Ok(enrollment)
+    }
+
+    pub fn get_totp_enrollment(&self, id: &str) -> Option<PendingTotpEnrollment> {
+        self.db().get(Kind::MfaEnrollment, id)
+    }
+
+    pub fn decrypt_totp_secret(
+        &self,
+        account_id: &str,
+        secret_enc: &str,
+    ) -> Result<Vec<u8>, String> {
+        crate::mfa::decrypt_secret(&self.mfa_key, account_id, secret_enc)
+    }
+
+    /// Verify the user's first TOTP code against a pending enrollment, enable
+    /// TOTP atomically with `last_used_step` set (preventing replay of the
+    /// enrollment code), and generate 10 hashed single-use recovery codes.
+    pub fn complete_totp_enrollment(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        enrollment_id: &str,
+        code: &str,
+    ) -> StoreResult<Option<PendingRecoveryView>> {
+        let db = self.db();
+        let Some(enrollment) = db.get::<PendingTotpEnrollment>(Kind::MfaEnrollment, enrollment_id)
+        else {
+            return Ok(None);
+        };
+        if enrollment.session_id != session_id || enrollment.account_id != account_id {
+            return Ok(None);
+        }
+        let Ok(secret) =
+            crate::mfa::decrypt_secret(&self.mfa_key, account_id, &enrollment.secret_enc)
+        else {
+            return Ok(None);
+        };
+        let Some(step) = crate::mfa::verify_totp_at(&secret, code, now_unix_secs(), None) else {
+            return Ok(None);
+        };
+
+        let recovery_codes = crate::mfa::generate_recovery_codes();
+        let hashes: Vec<String> = recovery_codes
+            .iter()
+            .map(|c| crate::mfa::hash_recovery_code(&self.mfa_key, account_id, c))
+            .collect();
+        let codes_json = serde_json::to_vec(&recovery_codes)
+            .map_err(|e| super::store::StoreError(e.to_string()))?;
+        let codes_enc = crate::mfa::encrypt_secret(&self.mfa_key, account_id, &codes_json)
+            .map_err(super::store::StoreError)?;
+        let view = PendingRecoveryView {
+            id: random_token(),
+            account_id: account_id.to_string(),
+            session_id: session_id.to_string(),
+            codes_enc,
+            is_regeneration: false,
+            expires_at: expires_in(300),
+        };
+        let now = now_ms();
+        db.mfa_totp_set(account_id, &enrollment.secret_enc, Some(step), now)?;
+        db.mfa_recovery_replace(account_id, &hashes, now)?;
+        db.delete(Kind::MfaEnrollment, enrollment_id)?;
+        db.put(
+            Kind::MfaRecoveryView,
+            &view.id,
+            &view,
+            Some(session_id),
+            None,
+            view.expires_at,
+        )?;
+        Ok(Some(view))
+    }
+
+    pub fn regenerate_recovery_codes(
+        &self,
+        session_id: &str,
+        account_id: &str,
+    ) -> StoreResult<PendingRecoveryView> {
+        let recovery_codes = crate::mfa::generate_recovery_codes();
+        let hashes: Vec<String> = recovery_codes
+            .iter()
+            .map(|c| crate::mfa::hash_recovery_code(&self.mfa_key, account_id, c))
+            .collect();
+        let codes_json = serde_json::to_vec(&recovery_codes)
+            .map_err(|e| super::store::StoreError(e.to_string()))?;
+        let codes_enc = crate::mfa::encrypt_secret(&self.mfa_key, account_id, &codes_json)
+            .map_err(super::store::StoreError)?;
+        let view = PendingRecoveryView {
+            id: random_token(),
+            account_id: account_id.to_string(),
+            session_id: session_id.to_string(),
+            codes_enc,
+            is_regeneration: true,
+            expires_at: expires_in(300),
+        };
+        let db = self.db();
+        db.mfa_recovery_replace(account_id, &hashes, now_ms())?;
+        db.put(
+            Kind::MfaRecoveryView,
+            &view.id,
+            &view,
+            Some(session_id),
+            None,
+            view.expires_at,
+        )?;
+        Ok(view)
+    }
+
+    pub fn get_recovery_view(&self, id: &str) -> Option<PendingRecoveryView> {
+        self.db().get(Kind::MfaRecoveryView, id)
+    }
+
+    pub fn take_recovery_view(&self, id: &str) -> StoreResult<Option<PendingRecoveryView>> {
+        self.db().take(Kind::MfaRecoveryView, id)
+    }
+
+    pub fn decrypt_recovery_codes(
+        &self,
+        account_id: &str,
+        codes_enc: &str,
+    ) -> Result<Vec<String>, String> {
+        let raw = crate::mfa::decrypt_secret(&self.mfa_key, account_id, codes_enc)?;
+        serde_json::from_slice(&raw).map_err(|e| e.to_string())
+    }
+
+    pub fn disable_totp_for_user(&self, account_id: &str) -> StoreResult<()> {
+        let db = self.db();
+        db.mfa_totp_delete(account_id)?;
+        db.mfa_recovery_delete_all(account_id)?;
+        Ok(())
+    }
+
+    pub fn recovery_code_count(&self, account_id: &str) -> StoreResult<usize> {
+        self.db().mfa_recovery_count(account_id)
+    }
+
+    pub fn put_account_mfa(&self, pending: PendingAccountMfa) -> StoreResult<()> {
+        let id = pending.id.clone();
+        let exp = pending.expires_at;
+        self.db()
+            .put(Kind::AccountMfa, &id, &pending, None, None, exp)
+    }
+
+    pub fn get_account_mfa(&self, id: &str) -> Option<PendingAccountMfa> {
+        self.db().get(Kind::AccountMfa, id)
+    }
+
+    pub fn take_account_mfa(&self, id: &str) -> StoreResult<Option<PendingAccountMfa>> {
+        self.db().take(Kind::AccountMfa, id)
     }
 }
 

@@ -38,6 +38,7 @@ rpassword = "7"
 # Provider state on the data volume (JS adapter.js parity). Bundled SQLite:
 # no system library to match, like node:sqlite being built into Node.
 rusqlite = { version = "0.44", features = ["bundled"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 # Follow-ons (not wired yet): argon2 (passwords), rustls (TLS)
 

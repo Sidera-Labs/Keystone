@@ -1,7 +1,7 @@
 //! `keystone-idp backup <dest-dir>` and `keystone-idp restore <backup-dir> [--force]` (#4).
 //!
 //! Creates online-consistent backups of `DATA_DIR` (`keystone.db` via SQLite
-//! `VACUUM INTO`, plus `jwks.json`, `cookie-keys.txt`, `throttle-key.txt`,
+//! `VACUUM INTO`, plus `jwks.json`, `cookie-keys.txt`, `throttle-key.txt`, `mfa-key.txt`,
 //! and `users.json`) while preserving `0600` file permissions (`0700` on the
 //! backup directory).
 //!
@@ -129,7 +129,12 @@ pub fn backup_data_dir(
         SCHEMA_VERSION
     };
 
-    for name in ["jwks.json", "cookie-keys.txt", "throttle-key.txt"] {
+    for name in [
+        "jwks.json",
+        "cookie-keys.txt",
+        "throttle-key.txt",
+        "mfa-key.txt",
+    ] {
         let src = data_dir.join(name);
         if src.exists() {
             let dst = dest_dir.join(name);
@@ -346,17 +351,18 @@ mod tests {
             assert_eq!(mode, 0o600, "{name} mode={mode:#o}");
         }
 
-        // 3. Simulate an upgrade to schema v2 (incompatible with v1 binary).
+        // 3. Simulate an upgrade to a future schema version (incompatible with this binary).
+        let future_version = SCHEMA_VERSION + 1;
         {
             let conn = Connection::open(data.join("keystone.db")).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE upgraded_v2_feature (id TEXT PRIMARY KEY); PRAGMA user_version = 2;",
-            )
+            conn.execute_batch(&format!(
+                "CREATE TABLE upgraded_future_feature (id TEXT PRIMARY KEY); PRAGMA user_version = {future_version};"
+            ))
             .unwrap();
         }
         let err = StateDb::open(&data.join("keystone.db")).unwrap_err();
         assert!(
-            err.contains("schema version 2 is newer"),
+            err.contains(&format!("schema version {future_version} is newer")),
             "unexpected error: {err}"
         );
 

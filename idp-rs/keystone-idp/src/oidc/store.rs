@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 
 /// Current SQLite schema version stored in `PRAGMA user_version` (#4).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS oidc_state (
@@ -41,6 +41,19 @@ CREATE TABLE IF NOT EXISTS login_throttle (
 );
 CREATE INDEX IF NOT EXISTS login_throttle_updated ON login_throttle (updated_at);
 CREATE INDEX IF NOT EXISTS login_throttle_seq ON login_throttle (seq);
+CREATE TABLE IF NOT EXISTS mfa_totp (
+  account_id     TEXT    PRIMARY KEY,
+  secret_enc     TEXT    NOT NULL,
+  last_used_step INTEGER,
+  enabled_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
+  account_id TEXT NOT NULL,
+  code_hash  TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (account_id, code_hash)
+);
+CREATE INDEX IF NOT EXISTS mfa_recovery_account ON mfa_recovery_codes (account_id);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +62,9 @@ pub enum Kind {
     Code,
     AccessToken,
     Session,
+    MfaEnrollment,
+    MfaRecoveryView,
+    AccountMfa,
 }
 
 impl Kind {
@@ -58,6 +74,9 @@ impl Kind {
             Kind::Code => "code",
             Kind::AccessToken => "access_token",
             Kind::Session => "session",
+            Kind::MfaEnrollment => "mfa_enrollment",
+            Kind::MfaRecoveryView => "mfa_recovery_view",
+            Kind::AccountMfa => "account_mfa",
         }
     }
 }
@@ -99,6 +118,11 @@ pub struct ThrottleRow {
     pub failures: u32,
     pub updated_at: u64,
     pub locked_until: Option<u64>,
+}
+
+fn mfa_failed(err: impl std::fmt::Display) -> StoreError {
+    tracing::error!(%err, "state store mfa operation failed");
+    StoreError(err.to_string())
 }
 
 fn throttle_failed(err: impl std::fmt::Display) -> StoreError {
@@ -647,6 +671,134 @@ impl StateDb {
                 params![now_ms() as i64],
             )
             .unwrap_or(0)
+    }
+
+    // --- MFA (TOTP + recovery codes, #2) ---
+
+    pub fn mfa_totp_get(&self, account_id: &str) -> StoreResult<Option<(String, Option<i64>)>> {
+        self.conn
+            .query_row(
+                "SELECT secret_enc, last_used_step FROM mfa_totp WHERE account_id = ?1",
+                params![account_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+            .map_err(mfa_failed)
+    }
+
+    pub fn mfa_totp_is_enabled(&self, account_id: &str) -> StoreResult<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM mfa_totp WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(mfa_failed)?;
+        Ok(exists.is_some())
+    }
+
+    pub fn mfa_totp_set(
+        &self,
+        account_id: &str,
+        secret_enc: &str,
+        last_used_step: Option<i64>,
+        enabled_at: u64,
+    ) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO mfa_totp (account_id, secret_enc, last_used_step, enabled_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![account_id, secret_enc, last_used_step, enabled_at as i64],
+            )
+            .map(drop)
+            .map_err(mfa_failed)
+    }
+
+    /// Atomically record `step` as used if and only if it is strictly newer
+    /// than `last_used_step`. Returns `false` on replay or concurrent reuse.
+    pub fn mfa_totp_mark_step(&self, account_id: &str, step: i64) -> StoreResult<bool> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE mfa_totp
+                 SET last_used_step = ?1
+                 WHERE account_id = ?2 AND (last_used_step IS NULL OR last_used_step < ?1)",
+                params![step, account_id],
+            )
+            .map_err(mfa_failed)?;
+        Ok(changed == 1)
+    }
+
+    pub fn mfa_totp_delete(&self, account_id: &str) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM mfa_totp WHERE account_id = ?1",
+                params![account_id],
+            )
+            .map(drop)
+            .map_err(mfa_failed)
+    }
+
+    pub fn mfa_recovery_replace(
+        &self,
+        account_id: &str,
+        hashes: &[String],
+        created_at: u64,
+    ) -> StoreResult<()> {
+        self.atomic(|db| {
+            db.conn
+                .execute(
+                    "DELETE FROM mfa_recovery_codes WHERE account_id = ?1",
+                    params![account_id],
+                )
+                .map_err(mfa_failed)?;
+            for hash in hashes {
+                db.conn
+                    .execute(
+                        "INSERT INTO mfa_recovery_codes (account_id, code_hash, created_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![account_id, hash, created_at as i64],
+                    )
+                    .map_err(mfa_failed)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically consume a single-use hashed recovery code.
+    pub fn mfa_recovery_consume(&self, account_id: &str, code_hash: &str) -> StoreResult<bool> {
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM mfa_recovery_codes WHERE account_id = ?1 AND code_hash = ?2",
+                params![account_id, code_hash],
+            )
+            .map_err(mfa_failed)?;
+        Ok(deleted == 1)
+    }
+
+    pub fn mfa_recovery_count(&self, account_id: &str) -> StoreResult<usize> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM mfa_recovery_codes WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .map_err(mfa_failed)?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn mfa_recovery_delete_all(&self, account_id: &str) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM mfa_recovery_codes WHERE account_id = ?1",
+                params![account_id],
+            )
+            .map(drop)
+            .map_err(mfa_failed)
     }
 }
 

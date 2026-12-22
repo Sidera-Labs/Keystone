@@ -195,9 +195,11 @@ pub struct KeyMaterial {
     pub jwks: JwksDocument,
     pub cookie_keys: Vec<String>,
     pub throttle_key: [u8; 32],
+    pub mfa_key: [u8; 32],
     pub jwks_path: PathBuf,
     pub cookie_keys_path: PathBuf,
     pub throttle_key_path: PathBuf,
+    pub mfa_key_path: PathBuf,
 }
 
 impl std::fmt::Debug for KeyMaterial {
@@ -206,6 +208,7 @@ impl std::fmt::Debug for KeyMaterial {
             .field("jwks_path", &self.jwks_path)
             .field("cookie_keys_path", &self.cookie_keys_path)
             .field("throttle_key_path", &self.throttle_key_path)
+            .field("mfa_key_path", &self.mfa_key_path)
             .field("signing_kid", &self.jwks.signing_kid())
             .field("cookie_key_count", &self.cookie_keys.len())
             .finish_non_exhaustive()
@@ -225,16 +228,20 @@ pub fn load_key_material(data_dir: &Path) -> Result<KeyMaterial, KeysError> {
     let jwks_path = data_dir.join("jwks.json");
     let cookie_keys_path = data_dir.join("cookie-keys.txt");
     let throttle_key_path = data_dir.join("throttle-key.txt");
+    let mfa_key_path = data_dir.join("mfa-key.txt");
     let jwks = load_or_create_signing_jwks(&jwks_path)?;
     let cookie_keys = load_or_create_cookie_keys(&cookie_keys_path)?;
     let throttle_key = load_or_create_throttle_key(&throttle_key_path)?;
+    let mfa_key = load_or_create_mfa_key(&mfa_key_path)?;
     Ok(KeyMaterial {
         jwks,
         cookie_keys,
         throttle_key,
+        mfa_key,
         jwks_path,
         cookie_keys_path,
         throttle_key_path,
+        mfa_key_path,
     })
 }
 
@@ -304,9 +311,19 @@ pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysE
     Ok(keys)
 }
 
+/// Load-or-create the 32-byte per-install AES-256-GCM / HMAC secret for MFA
+/// at-rest encryption and recovery-code hashing (`mfa-key.txt`, mode 0600) (#2).
+pub fn load_or_create_mfa_key(file_path: &Path) -> Result<[u8; 32], KeysError> {
+    load_or_create_32byte_key(file_path)
+}
+
 /// Load-or-create the 32-byte per-install HMAC secret for login-throttle keys
 /// (`throttle-key.txt`, mode 0600). Kept off Config/State logs (#6).
 pub fn load_or_create_throttle_key(file_path: &Path) -> Result<[u8; 32], KeysError> {
+    load_or_create_32byte_key(file_path)
+}
+
+fn load_or_create_32byte_key(file_path: &Path) -> Result<[u8; 32], KeysError> {
     if let Ok(raw) = fs::read_to_string(file_path) {
         if let Some(decoded) = hex_decode_32(raw.trim()) {
             return Ok(decoded);

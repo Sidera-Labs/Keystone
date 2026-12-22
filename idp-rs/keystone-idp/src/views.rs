@@ -81,6 +81,75 @@ const STYLE: &str = r#"    :root { color-scheme: dark; }
     :focus-visible {
       outline: 2px solid #6ee7b7;
       outline-offset: 2px;
+    }
+    a {
+      color: #6ee7b7;
+      display: inline-block;
+      min-height: 24px;
+      min-width: 24px;
+      padding: 4px 0;
+    }
+    .step { font-size: 0.85rem; color: #9aa8b7; margin: 0 0 8px; }
+    .field-error { color: #fecdd3; font-size: 0.85rem; margin: 6px 0 0; }
+    .qr-wrap { background: #ffffff; padding: 12px; border-radius: 12px; display: inline-block; margin: 12px 0; max-width: 100%; box-sizing: border-box; }
+    .qr-wrap img { display: block; max-width: 100%; height: auto; }
+    code.secret {
+      display: block;
+      padding: 10px 12px;
+      background: #0f1419;
+      border: 1px solid #64748b;
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.95rem;
+      overflow-wrap: anywhere;
+      user-select: all;
+    }
+    ol.codes {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #0f1419;
+      border: 1px solid #64748b;
+      border-radius: 8px;
+      padding: 16px 16px 16px 36px;
+      margin: 12px 0;
+      line-height: 1.8;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .actions > * { flex: 1 1 140px; text-align: center; box-sizing: border-box; }
+    a.btn-link {
+      display: inline-block;
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid #64748b;
+      color: #e7ecf3;
+      text-decoration: none;
+      font-weight: 700;
+      box-sizing: border-box;
+      text-align: center;
+      width: 100%;
+    }
+    button.danger, a.danger {
+      background: #991b1b;
+      color: #ffffff;
+      border: 1px solid #fecdd3;
+    }
+    .checkbox-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .checkbox-row input[type="checkbox"] {
+      width: 24px;
+      height: 24px;
+      min-width: 24px;
+      margin: 0;
+      accent-color: #6ee7b7;
+    }
+    .checkbox-row label { margin: 2px 0 0; }
+    .cancel-form { margin-top: 20px; border-top: 1px solid #2a3544; padding-top: 12px; }
+    @media (max-width: 480px) {
+      main { margin: 16px; padding: 20px; }
     }"#;
 
 fn layout(title: &str, body: &str) -> String {
@@ -245,6 +314,411 @@ pub fn logout_success_page(client_name: Option<&str>) -> String {
     )
 }
 
+/// Progressive-enhancement client script served at `/assets/mfa.js` under
+/// strict `script-src 'self'` CSP (no inline scripts). Everything works without JS.
+pub const MFA_JS: &str = r#"(function () {
+  "use strict";
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest && ev.target.closest("[data-copy-target]");
+    if (!btn || !navigator.clipboard) return;
+    var targetId = btn.getAttribute("data-copy-target");
+    var el = targetId && document.getElementById(targetId);
+    if (!el) return;
+    var text = (el.getAttribute("data-copy-value") || el.textContent || "").trim();
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(function () {
+      var orig = btn.getAttribute("data-orig-label") || btn.textContent;
+      btn.setAttribute("data-orig-label", orig);
+      btn.textContent = "Copied";
+      setTimeout(function () { btn.textContent = orig; }, 2000);
+    }).catch(function () {});
+  });
+})();
+"#;
+
+fn layout_with_mfa_script(title: &str, body: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  <style>
+{STYLE}
+  </style>
+  <script src="/assets/mfa.js" defer></script>
+</head>
+<body>
+  <main>{body}</main>
+</body>
+</html>"#,
+        title = escape_html(title),
+    )
+}
+
+fn cancel_sign_out_form(action: &str, csrf_token: &str) -> String {
+    format!(
+        r#"<form class="cancel-form" method="post" action="{action}">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button type="submit" class="secondary">Cancel and sign out</button>
+      </form>"#,
+        action = escape_html(action),
+        csrf = escape_html(csrf_token),
+    )
+}
+
+/// MFA challenge page (`/interaction/:uid/mfa` or `/account/login/mfa`),
+/// following Prism's WCAG 2.2 AA design spec (#2).
+pub fn mfa_challenge_page(
+    action: &str,
+    cancel_action: &str,
+    switch_href: &str,
+    csrf_token: &str,
+    mode_recovery: bool,
+    error: Option<&str>,
+) -> String {
+    let error_summary = error.map(error_html).unwrap_or_default();
+    let inline_error = error
+        .map(|msg| {
+            format!(
+                r#"<p id="code-error" class="field-error">{}</p>"#,
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+    let aria_attrs = if error.is_some() {
+        r#" aria-invalid="true" aria-describedby="code-error""#
+    } else if mode_recovery {
+        r#" aria-describedby="code-hint""#
+    } else {
+        ""
+    };
+
+    let (context_line, field_block, mode_input, switch_label) = if mode_recovery {
+        (
+            "Enter one of your single-use recovery codes.",
+            format!(
+                r#"<label for="code">Recovery code</label>
+        <p id="code-hint" class="muted">Format: xxxx-xxxx</p>
+        <input id="code" name="code" autocomplete="off" maxlength="16" required autofocus{aria_attrs}>
+        {inline_error}"#
+            ),
+            r#"<input type="hidden" name="mode" value="recovery">"#,
+            "Use an authenticator app code instead",
+        )
+    } else {
+        (
+            "Enter the 6-digit code from your authenticator app.",
+            format!(
+                r#"<label for="code">Authentication code</label>
+        <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="8" required autofocus{aria_attrs}>
+        {inline_error}"#
+            ),
+            r#"<input type="hidden" name="mode" value="totp">"#,
+            "Use a recovery code instead",
+        )
+    };
+
+    let body = format!(
+        r#"
+      <h1>Two-step verification</h1>
+      <p>{context_line}</p>
+      {error_summary}
+      <form method="post" action="{action}">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        {mode_input}
+        {field_block}
+        <button type="submit">Verify</button>
+      </form>
+      <p class="muted"><a href="{switch_href}">{switch_label}</a></p>
+      {cancel}
+    "#,
+        action = escape_html(action),
+        csrf = escape_html(csrf_token),
+        switch_href = escape_html(switch_href),
+        cancel = cancel_sign_out_form(cancel_action, csrf_token),
+    );
+    layout("Two-step verification — Keystone", &body)
+}
+
+/// Direct sign-in page for `/account/login` so users can manage MFA without
+/// going through an OIDC client app.
+pub fn account_login_page(csrf_token: &str, error: Option<&str>) -> String {
+    let error_html = error.map(error_html).unwrap_or_default();
+    let body = format!(
+        r#"
+      <h1>Sign in to your account</h1>
+      <p>Sign in with your Keystone credentials to manage two-step verification.</p>
+      {error_html}
+      <form method="post" action="/account/login">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" required autofocus>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign in</button>
+      </form>
+    "#,
+        csrf = escape_html(csrf_token),
+    );
+    layout("Account sign-in — Keystone", &body)
+}
+
+/// Step 1 of 3 (or MFA status dashboard when already enabled) at `/account/mfa`.
+pub fn mfa_account_page(
+    username: &str,
+    totp_enabled: bool,
+    recovery_count: usize,
+    csrf_token: &str,
+    notice: Option<&str>,
+) -> String {
+    let notice_html = notice
+        .map(|n| format!(r#"<p role="status">{}</p>"#, escape_html(n)))
+        .unwrap_or_default();
+    let main_section = if totp_enabled {
+        format!(
+            r#"
+      <h1>Two-step verification</h1>
+      <p>Signed in as <strong>{user}</strong>. Two-step verification is on.</p>
+      {notice_html}
+      <p class="muted">Remaining single-use recovery codes: <strong>{recovery_count}</strong>.</p>
+      <a class="btn-link" href="/account/mfa/recovery/regenerate">Regenerate recovery codes</a>
+      <a class="btn-link danger" href="/account/mfa/disable">Turn off two-step verification</a>
+      {cancel}
+    "#,
+            user = escape_html(username),
+            cancel = cancel_sign_out_form("/account/logout", csrf_token),
+        )
+    } else {
+        format!(
+            r#"
+      <p class="step">Step 1 of 3</p>
+      <h1>Two-step verification</h1>
+      <p>Protect your account (<strong>{user}</strong>) by requiring a 6-digit code from an authenticator app after your password.</p>
+      {notice_html}
+      <form method="post" action="/account/mfa/totp/start">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button type="submit">Set up authenticator app</button>
+      </form>
+      {cancel}
+    "#,
+            user = escape_html(username),
+            csrf = escape_html(csrf_token),
+            cancel = cancel_sign_out_form("/account/logout", csrf_token),
+        )
+    };
+    layout("Two-step verification — Keystone", &main_section)
+}
+
+/// Step 2 of 3: scan QR code or enter manual secret, then verify first 6-digit code.
+pub fn mfa_enroll_scan_page(
+    csrf_token: &str,
+    enrollment_id: &str,
+    qr_data_uri: &str,
+    formatted_secret: &str,
+    raw_base32_secret: &str,
+    otpauth_uri: &str,
+    error: Option<&str>,
+) -> String {
+    let error_summary = error.map(error_html).unwrap_or_default();
+    let inline_error = error
+        .map(|msg| {
+            format!(
+                r#"<p id="code-error" class="field-error">{}</p>"#,
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+    let aria_attrs = if error.is_some() {
+        r#" aria-invalid="true" aria-describedby="code-error""#
+    } else {
+        ""
+    };
+    let body = format!(
+        r#"
+      <p class="step">Step 2 of 3</p>
+      <h1>Set up authenticator app</h1>
+      <p>Scan this QR code with your authenticator app, or enter the setup key manually.</p>
+      {error_summary}
+      <div class="qr-wrap">
+        <img src="{qr}" alt="QR code for your authenticator app" width="200" height="200">
+      </div>
+      <p class="muted">Manual setup key:</p>
+      <code id="totp-secret" class="secret" data-copy-value="{raw_secret}">{formatted_secret}</code>
+      <div class="actions">
+        <button type="button" class="secondary" data-copy-target="totp-secret">Copy key</button>
+        <a class="btn-link" href="{otpauth}">Open in authenticator app</a>
+      </div>
+      <form method="post" action="/account/mfa/totp/verify">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <input type="hidden" name="enrollment_id" value="{eid}">
+        <label for="code">Authentication code</label>
+        <p class="muted">Enter the 6-digit code your app shows to finish.</p>
+        <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="8" required autofocus{aria_attrs}>
+        {inline_error}
+        <button type="submit">Verify and continue</button>
+      </form>
+      {cancel}
+    "#,
+        qr = escape_html(qr_data_uri),
+        raw_secret = escape_html(raw_base32_secret),
+        formatted_secret = escape_html(formatted_secret),
+        otpauth = escape_html(otpauth_uri),
+        csrf = escape_html(csrf_token),
+        eid = escape_html(enrollment_id),
+        cancel = cancel_sign_out_form("/account/logout", csrf_token),
+    );
+    layout_with_mfa_script("Set up authenticator app — Keystone", &body)
+}
+
+/// Step 3 of 3: display single-use recovery codes once with download, copy, and
+/// required confirmation checkbox.
+pub fn mfa_recovery_codes_page(
+    csrf_token: &str,
+    view_id: &str,
+    codes: &[String],
+    is_regeneration: bool,
+    error: Option<&str>,
+) -> String {
+    let error_summary = error.map(error_html).unwrap_or_default();
+    let list_items: String = codes
+        .iter()
+        .map(|c| format!("<li>{}</li>", escape_html(c)))
+        .collect::<Vec<_>>()
+        .join(
+            "
+        ",
+        );
+    let plain_text = format!(
+        "Keystone recovery codes (single-use — store safely):
+
+{}
+",
+        codes.join(
+            "
+"
+        )
+    );
+    let download_uri = format!(
+        "data:text/plain;charset=utf-8,{}",
+        percent_encode(&plain_text)
+    );
+    let heading = if is_regeneration {
+        "Your new recovery codes"
+    } else {
+        "Save your recovery codes"
+    };
+    let intro = if is_regeneration {
+        "Your previous recovery codes no longer work. Save these new single-use codes now — they will not be shown again."
+    } else {
+        "Save these single-use recovery codes in a safe place. Each code can be used once if you lose access to your authenticator app. They will not be shown again."
+    };
+    let body = format!(
+        r#"
+      <p class="step">Step 3 of 3</p>
+      <h1>{heading}</h1>
+      <p>{intro}</p>
+      {error_summary}
+      <ol id="recovery-codes-list" class="codes" data-copy-value="{plain_attr}">
+        {list_items}
+      </ol>
+      <div class="actions">
+        <a class="btn-link" href="{download_uri}" download="keystone-recovery-codes.txt">Download as .txt</a>
+        <button type="button" class="secondary" data-copy-target="recovery-codes-list">Copy all</button>
+      </div>
+      <form method="post" action="/account/mfa/recovery/confirm">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <input type="hidden" name="view_id" value="{vid}">
+        <div class="checkbox-row">
+          <input type="checkbox" id="saved" name="saved" value="1" required>
+          <label for="saved">I saved these codes</label>
+        </div>
+        <button type="submit">Continue</button>
+      </form>
+      {cancel}
+    "#,
+        plain_attr = escape_html(&plain_text),
+        csrf = escape_html(csrf_token),
+        vid = escape_html(view_id),
+        cancel = cancel_sign_out_form("/account/logout", csrf_token),
+    );
+    layout_with_mfa_script("Save recovery codes — Keystone", &body)
+}
+
+/// Enrollment completion page.
+pub fn mfa_enabled_success_page(csrf_token: &str) -> String {
+    let body = format!(
+        r#"
+      <h1>Two-step verification is on.</h1>
+      <p>Your authenticator app and recovery codes are active for future sign-ins.</p>
+      <a class="btn-link" href="/account/mfa">Back to account security</a>
+      {cancel}
+    "#,
+        cancel = cancel_sign_out_form("/account/logout", csrf_token),
+    );
+    layout("Two-step verification is on — Keystone", &body)
+}
+
+/// Confirm disabling MFA: states the consequence in words, requires password +
+/// current authentication/recovery code, danger-styled button.
+pub fn mfa_disable_page(csrf_token: &str, error: Option<&str>) -> String {
+    let error_summary = error.map(error_html).unwrap_or_default();
+    let body = format!(
+        r#"
+      <h1>Turn off two-step verification</h1>
+      <p>Turning off two-step verification removes your authenticator app and deletes all remaining recovery codes. Your account will only be protected by your password.</p>
+      {error_summary}
+      <form method="post" action="/account/mfa/disable">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <label for="password">Current password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+        <label for="code">Current 6-digit code or recovery code</label>
+        <input id="code" name="code" autocomplete="one-time-code" maxlength="16" required>
+        <button type="submit" class="danger">Turn off two-step verification</button>
+      </form>
+      <p class="muted"><a href="/account/mfa">Back to account security</a></p>
+      {cancel}
+    "#,
+        csrf = escape_html(csrf_token),
+        cancel = cancel_sign_out_form("/account/logout", csrf_token),
+    );
+    layout("Turn off two-step verification — Keystone", &body)
+}
+
+/// Confirm regenerating recovery codes: requires password + current code.
+pub fn mfa_regenerate_page(csrf_token: &str, error: Option<&str>) -> String {
+    let error_summary = error.map(error_html).unwrap_or_default();
+    let body = format!(
+        r#"
+      <h1>Regenerate recovery codes</h1>
+      <p>Generating a new set of recovery codes immediately invalidates all of your existing recovery codes.</p>
+      {error_summary}
+      <form method="post" action="/account/mfa/recovery/regenerate">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <label for="password">Current password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+        <label for="code">Current 6-digit authenticator code</label>
+        <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="8" required>
+        <button type="submit">Regenerate recovery codes</button>
+      </form>
+      <p class="muted"><a href="/account/mfa">Back to account security</a></p>
+      {cancel}
+    "#,
+        csrf = escape_html(csrf_token),
+        cancel = cancel_sign_out_form("/account/logout", csrf_token),
+    );
+    layout("Regenerate recovery codes — Keystone", &body)
+}
+
+/// Shown when the user clicks "Cancel and sign out" during MFA.
+pub fn mfa_cancelled_page() -> String {
+    layout(
+        "Sign-in cancelled — Keystone",
+        "<h1>Sign-in cancelled</h1><p>You have been signed out. You can close this window or return to your application to sign in again.</p>",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,7 +819,7 @@ port (for example <code>ssh -L 8080:127.0.0.1:&lt;port&gt; &lt;host&gt;</code>) 
     // #10: WCAG 2.2 AA 1.4.11 non-text contrast and 2.4.7/2.4.11/2.4.13 focus.
     #[test]
     fn style_meets_contrast_and_focus_spec() {
-        assert_eq!(STYLE.matches("border: 1px solid #64748b;").count(), 2);
+        assert!(STYLE.matches("border: 1px solid #64748b;").count() >= 2);
         assert!(!STYLE.contains("#334155"));
         assert!(STYLE.contains(":focus-visible {"));
         assert!(STYLE.contains("outline: 2px solid #6ee7b7;"));

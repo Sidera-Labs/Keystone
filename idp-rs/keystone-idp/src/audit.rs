@@ -46,6 +46,10 @@ pub enum AuditEventKind {
     MfaEnrolled,
     #[serde(rename = "mfa.disabled")]
     MfaDisabled,
+    #[serde(rename = "mfa.challenge")]
+    MfaChallenge,
+    #[serde(rename = "mfa.recovery_regenerated")]
+    MfaRecoveryRegenerated,
     #[serde(rename = "key.rotated")]
     KeyRotated,
     #[serde(rename = "token.issued")]
