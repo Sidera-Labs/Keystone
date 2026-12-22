@@ -31,5 +31,5 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Json<Value> 
 }
 
 pub async fn jwks(State(state): State<AppState>) -> Json<Value> {
-    Json(state.public_jwks().clone())
+    Json(state.public_jwks())
 }

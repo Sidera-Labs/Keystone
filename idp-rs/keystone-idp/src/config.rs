@@ -44,6 +44,10 @@ pub struct Config {
     /// (`ks_session`). Default 28 800 (8 hours); 0 and invalid values refuse
     /// to boot (#9). Never extends past the 14-day absolute session lifetime.
     pub session_idle_secs: u64,
+    /// `KEYSTONE_KEY_OVERLAP_SECS`: seconds a rotated-out signing key stays in
+    /// `/jwks` for token verification before retiring (#3). Default 86 400 (24h).
+    /// `0` retires the previous key immediately.
+    pub key_overlap_secs: u64,
 }
 
 impl Config {
@@ -70,6 +74,10 @@ impl Config {
         let pending_interactions_max =
             positive_env("KEYSTONE_PENDING_INTERACTIONS_MAX", 10_000)? as usize;
         let session_idle_secs = positive_env("KEYSTONE_SESSION_IDLE_SECS", 8 * 60 * 60)?;
+        let key_overlap_secs = non_negative_env(
+            "KEYSTONE_KEY_OVERLAP_SECS",
+            crate::keys::DEFAULT_OVERLAP_SECS,
+        )?;
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
@@ -89,6 +97,7 @@ impl Config {
             interaction_ttl_secs,
             pending_interactions_max,
             session_idle_secs,
+            key_overlap_secs,
         })
     }
 }
@@ -192,6 +201,18 @@ fn hsts_max_age(value: Option<&str>) -> Result<Option<u64>, SecurityError> {
 /// A whole number greater than zero from the environment; unset or empty is
 /// `default`. Anything else refuses to boot, so a typo cannot silently turn a
 /// limit off.
+fn non_negative_env(name: &str, default: u64) -> Result<u64, SecurityError> {
+    match env::var(name) {
+        Err(_) => Ok(default),
+        Ok(v) if v.trim().is_empty() => Ok(default),
+        Ok(v) => v.trim().parse::<u64>().map_err(|_| {
+            SecurityError::new(format!(
+                "{name} must be a whole number of seconds (0 allowed), got `{v}`"
+            ))
+        }),
+    }
+}
+
 fn positive_env(name: &str, default: u64) -> Result<u64, SecurityError> {
     match env::var(name) {
         Err(_) => Ok(default),
@@ -288,6 +309,7 @@ mod tests {
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
             session_idle_secs: 8 * 60 * 60,
+            key_overlap_secs: crate::keys::DEFAULT_OVERLAP_SECS,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.to_ascii_lowercase().contains("password"));

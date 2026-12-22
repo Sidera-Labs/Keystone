@@ -16,8 +16,12 @@ use subtle::ConstantTimeEq;
 
 use super::store::{now_ms, Kind, StateDb, StoreResult};
 
+use crate::audit;
 use crate::config::Config;
-use crate::keys::{public_jwks_document, KeyMaterial};
+use crate::keys::{
+    now_unix_secs, public_jwks_document_at, write_signing_jwks_atomic, JwksDocument, KeyMaterial,
+    RotationOutcome,
+};
 use crate::throttle::Throttle;
 use crate::users::{UserClaims, UserStore};
 
@@ -159,16 +163,22 @@ pub struct LogoutRequest {
     pub post_logout_redirect_uri: Option<String>,
 }
 
+struct SigningKeys {
+    jwks: JwksDocument,
+    signing_jwk: Jwk,
+}
+
 pub struct OidcRuntime {
     pub config: Config,
     pub client: ClientConfig,
     users: RwLock<UserStore>,
     /// One-time code for first-run setup; `Some` only while there are no users.
     setup_code: Mutex<Option<String>>,
-    /// Client addresses that count as "this machine" for first-run setup.
+    /// Client addresses that count as "this machine" for first-run setup and
+    /// local-only admin endpoints.
     local_ips: Vec<IpAddr>,
-    signing_jwk: Jwk,
-    public_jwks: serde_json::Value,
+    jwks_path: PathBuf,
+    signing: RwLock<SigningKeys>,
     store: Mutex<StateDb>,
     /// In-flight reservations; tallies live in `store`. Lock order: this,
     /// then `store`.
@@ -207,7 +217,13 @@ impl OidcRuntime {
         let signing_jwk =
             Jwk::from_bytes(serde_json::to_vec(&private_val).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        let public_jwks = public_jwks_document(&keys.jwks).map_err(|e| e.to_string())?;
+        // Validate public JWKS conversion at boot.
+        let _ = public_jwks_document_at(&keys.jwks, now_unix_secs()).map_err(|e| e.to_string())?;
+        let jwks_path = keys.jwks_path;
+        let signing = RwLock::new(SigningKeys {
+            jwks: keys.jwks,
+            signing_jwk,
+        });
         let setup_code = users.is_empty().then(new_setup_code);
         let local_ips = local_addresses(config.setup_trust_gateway);
         let auth_rate = crate::auth_rate::AuthRateLimit::new(
@@ -225,8 +241,8 @@ impl OidcRuntime {
             users: RwLock::new(users),
             setup_code: Mutex::new(setup_code),
             local_ips,
-            signing_jwk,
-            public_jwks,
+            jwks_path,
+            signing,
             store: Mutex::new(store),
             throttle: Mutex::new(throttle),
             auth_rate: Mutex::new(auth_rate),
@@ -239,8 +255,90 @@ impl OidcRuntime {
         self.config.issuer_is_https()
     }
 
-    pub fn public_jwks(&self) -> &serde_json::Value {
-        &self.public_jwks
+    /// Public JWKS document (active key + non-expired overlap keys, private
+    /// material stripped).
+    pub fn public_jwks(&self) -> serde_json::Value {
+        self.public_jwks_at(now_unix_secs())
+    }
+
+    pub fn public_jwks_at(&self, now_secs: u64) -> serde_json::Value {
+        let guard = self.signing.read().expect("signing lock");
+        public_jwks_document_at(&guard.jwks, now_secs)
+            .unwrap_or_else(|_| serde_json::json!({ "keys": [] }))
+    }
+
+    /// Rotate the active RS256 signing key in place and persist `jwks.json`
+    /// atomically with mode `0600` (#3).
+    pub fn rotate_signing_key(
+        &self,
+        overlap_secs: Option<u64>,
+        source: &str,
+    ) -> Result<RotationOutcome, String> {
+        let overlap = overlap_secs.unwrap_or(self.config.key_overlap_secs);
+        let now_secs = now_unix_secs();
+        let mut guard = self.signing.write().expect("signing lock");
+        let mut next_jwks = guard.jwks.clone();
+        let outcome = next_jwks
+            .rotate(overlap, now_secs)
+            .map_err(|e| e.to_string())?;
+        let new_private = next_jwks
+            .keys
+            .first()
+            .ok_or_else(|| "rotated JWKS has no active key".to_string())?;
+        let new_signing_jwk =
+            Jwk::from_bytes(serde_json::to_vec(new_private).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        write_signing_jwks_atomic(&self.jwks_path, &next_jwks).map_err(|e| e.to_string())?;
+        guard.jwks = next_jwks;
+        guard.signing_jwk = new_signing_jwk;
+        drop(guard);
+
+        audit::emit_key_rotated(
+            outcome.old_kid.as_deref(),
+            &outcome.new_kid,
+            overlap,
+            source,
+        );
+        tracing::info!(
+            old_kid = outcome.old_kid.as_deref().unwrap_or("none"),
+            new_kid = %outcome.new_kid,
+            overlap_secs = overlap,
+            "rotated RS256 signing key"
+        );
+        Ok(outcome)
+    }
+
+    /// Prune retired keys from memory and `jwks.json`.
+    pub fn prune_retired_keys(&self) -> usize {
+        let now_secs = now_unix_secs();
+        let mut guard = self.signing.write().expect("signing lock");
+        let removed = guard.jwks.prune_retired(now_secs);
+        if !removed.is_empty() {
+            if let Err(err) = write_signing_jwks_atomic(&self.jwks_path, &guard.jwks) {
+                tracing::warn!(%err, "failed to persist pruned jwks.json");
+            } else {
+                tracing::info!(
+                    count = removed.len(),
+                    "retired signing key(s) pruned from JWKS"
+                );
+            }
+        }
+        removed.len()
+    }
+
+    #[cfg(test)]
+    pub fn set_key_retire_at_for_test(&self, kid: &str, retire_at: u64) {
+        let mut guard = self.signing.write().expect("signing lock");
+        for key in &mut guard.jwks.keys {
+            if key.get("kid").and_then(|v| v.as_str()) == Some(kid) {
+                if let Some(obj) = key.as_object_mut() {
+                    obj.insert(
+                        crate::keys::RETIRE_AT_FIELD.into(),
+                        serde_json::Value::from(retire_at),
+                    );
+                }
+            }
+        }
     }
 
     fn users(&self) -> std::sync::RwLockReadGuard<'_, UserStore> {
@@ -654,11 +752,14 @@ impl OidcRuntime {
         self.db().refuse_table_writes(table);
     }
 
-    /// Drop expired state. Safe to call on a timer.
+    /// Drop expired state and retired signing keys. Safe to call on a timer.
     pub fn prune_expired(&self) -> usize {
         let throttle = self.throttle.lock().expect("throttle lock");
         let db = self.db();
-        db.prune() + throttle.prune(&db, now_ms()).unwrap_or(0)
+        let rows = db.prune() + throttle.prune(&db, now_ms()).unwrap_or(0);
+        drop(db);
+        drop(throttle);
+        rows + self.prune_retired_keys()
     }
 
     /// Reserve a login attempt before the password check (see
@@ -694,7 +795,8 @@ impl OidcRuntime {
 
     /// Current active signing `kid`.
     pub fn signing_kid(&self) -> String {
-        self.signing_jwk.key_id().unwrap_or("unknown").to_string()
+        let guard = self.signing.read().expect("signing lock");
+        guard.signing_jwk.key_id().unwrap_or("unknown").to_string()
     }
 
     /// Clear unlocked tallies after a success.
@@ -703,15 +805,24 @@ impl OidcRuntime {
         let _ = throttle.reset(&self.db(), keys, now_ms());
     }
 
-    /// Audience of an ID token we signed. Expiry is not checked: a logout hint
-    /// is commonly an expired ID token (oidc-provider accepts those too).
+    /// Audience of an ID token we signed (checks active and non-retired overlap
+    /// keys by `kid`). Expiry is not checked: a logout hint is commonly an
+    /// expired ID token (oidc-provider accepts those too).
     pub fn id_token_hint_audience(&self, hint: &str) -> Result<String, &'static str> {
-        jwt::decode_header(hint).map_err(|_| "could not decode id_token_hint")?;
-        let jwk_value = self
-            .public_jwks
+        let header = jwt::decode_header(hint).map_err(|_| "could not decode id_token_hint")?;
+        let hint_kid = header.claim("kid").and_then(|v| v.as_str());
+        let jwks = self.public_jwks();
+        let keys = jwks
             .get("keys")
-            .and_then(|k| k.get(0))
+            .and_then(|k| k.as_array())
             .ok_or("could not validate id_token_hint")?;
+        let jwk_value = match hint_kid {
+            Some(kid) => keys
+                .iter()
+                .find(|k| k.get("kid").and_then(|v| v.as_str()) == Some(kid))
+                .ok_or("could not validate id_token_hint")?,
+            None => keys.first().ok_or("could not validate id_token_hint")?,
+        };
         let jwk = Jwk::from_bytes(
             serde_json::to_vec(jwk_value).map_err(|_| "could not validate id_token_hint")?,
         )
@@ -774,14 +885,18 @@ impl OidcRuntime {
             )
             .map_err(|e| e.to_string())?;
 
+        let signing_jwk = {
+            let guard = self.signing.read().expect("signing lock");
+            guard.signing_jwk.clone()
+        };
         let mut header = JwsHeader::new();
         header.set_token_type("JWT");
-        if let Some(kid) = self.signing_jwk.key_id() {
+        if let Some(kid) = signing_jwk.key_id() {
             header.set_key_id(kid);
         }
 
         let signer = RS256
-            .signer_from_jwk(&self.signing_jwk)
+            .signer_from_jwk(&signing_jwk)
             .map_err(|e| e.to_string())?;
         jwt::encode_with_signer(&payload, &header, &signer).map_err(|e| e.to_string())
     }
