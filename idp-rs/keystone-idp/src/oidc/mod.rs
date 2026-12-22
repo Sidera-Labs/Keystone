@@ -603,6 +603,47 @@ mod parity_tests {
     }
 
     #[tokio::test]
+    async fn seven_distinct_ips_do_not_hard_lock_owner_from_eighth_ip() {
+        let state = proxied_state();
+        // 7 distinct client IPs fail against alice; after 5, per-account backoff is 1s
+        // (not a 15-min hard lock). Wait the short backoff as needed so all 7 IPs hit
+        // the login endpoint, then verify the 8th IP signs in with the right password.
+        for i in 1..=7 {
+            let mut b = Browser::new(&state);
+            b.peer = "172.30.84.2:4000".parse().unwrap();
+            let uid = b.start(AUTH).await;
+            let csrf = b.login_page(&uid).await;
+            let ip = format!("198.51.100.{i}");
+            let res = b.submit_via(&uid, &csrf, "alice", "wrong", &ip).await;
+            assert!(
+                res.status() == StatusCode::UNAUTHORIZED
+                    || res.status() == StatusCode::TOO_MANY_REQUESTS,
+                "ip {ip} got {}",
+                res.status()
+            );
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                let ra: u64 = res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(999);
+                assert!(ra <= 4, "expected short backoff, got Retry-After: {ra}");
+            }
+        }
+        // Wait out the 1s backoff (at most 1s because IPs 6 & 7 fired within the 1s cooldown).
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        let mut owner = Browser::new(&state);
+        owner.peer = "172.30.84.2:4001".parse().unwrap();
+        let uid = owner.start(AUTH).await;
+        let csrf = owner.login_page(&uid).await;
+        let res = owner
+            .submit_via(&uid, &csrf, "alice", PASSWORD, "198.51.100.8")
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
     async fn untrusted_peer_cannot_rotate_xff_to_dodge_the_lockout() {
         for state in [proxied_state(), test_state()] {
             let status = sixth_attempt_after_five_ip_failures(&state, "203.0.113.9:4000", |i| {

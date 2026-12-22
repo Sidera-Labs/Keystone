@@ -183,11 +183,12 @@ if not has_table:
              "throttle in memory (stale or wrong build?)")
 now = int(time.time() * 1000)
 row = conn.execute(
-    "SELECT locked_until FROM login_throttle WHERE key = ?", (f"user:{user}",)
+    "SELECT key, locked_until FROM login_throttle WHERE key = ? AND locked_until > ?",
+    (f"ip_user:127.0.0.1|{user}", now),
 ).fetchone()
-if not row or not row[0] or row[0] <= now:
-    sys.exit(f"FAIL: no live lock for user:{user} in keystone.db before the restart")
-print(f"lock is on disk: user:{user} locked for {(row[0] - now) // 1000}s more")
+if not row:
+    sys.exit(f"FAIL: no live lock for ip_user:127.0.0.1|{user} in keystone.db before the restart")
+print(f"lock is on disk: {row[0]} locked for {(row[1] - now) // 1000}s more")
 PY
 
 echo "== Restart IdP"
