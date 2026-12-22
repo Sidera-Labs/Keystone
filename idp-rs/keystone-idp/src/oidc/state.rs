@@ -669,10 +669,11 @@ impl OidcRuntime {
         throttle.begin(&self.db(), keys, now_ms())
     }
 
-    /// Release a reservation and record its outcome.
-    pub fn throttle_finish(&self, keys: &[String], succeeded: bool) {
+    /// Release a reservation and record its outcome. Returns
+    /// `Some(lockout_secs)` if this failure triggered a new lockout/cooldown.
+    pub fn throttle_finish(&self, keys: &[String], succeeded: bool) -> Option<u64> {
         let mut throttle = self.throttle.lock().expect("throttle lock");
-        throttle.finish(&self.db(), keys, now_ms(), succeeded);
+        throttle.finish(&self.db(), keys, now_ms(), succeeded)
     }
 
     /// Whether any key is locked; `Err(retry_after_secs)` if so.
@@ -682,10 +683,18 @@ impl OidcRuntime {
     }
 
     /// Count a failure. A store error is logged and closes the throttle for a
-    /// while (fail closed).
-    pub fn throttle_record_failure(&self, keys: &[String]) {
+    /// while (fail closed). Returns `Some(lockout_secs)` if a lock was triggered.
+    pub fn throttle_record_failure(&self, keys: &[String]) -> Option<u64> {
         let mut throttle = self.throttle.lock().expect("throttle lock");
-        let _ = throttle.record_failure(&self.db(), keys, now_ms());
+        throttle
+            .record_failure(&self.db(), keys, now_ms())
+            .ok()
+            .flatten()
+    }
+
+    /// Current active signing `kid`.
+    pub fn signing_kid(&self) -> String {
+        self.signing_jwk.key_id().unwrap_or("unknown").to_string()
     }
 
     /// Clear unlocked tallies after a success.

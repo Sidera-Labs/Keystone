@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::pkce;
 use super::state::{expires_in, random_token, AccessTokenRecord, AppState, TTL_ACCESS};
+use crate::audit::{self, AuditEvent, AuditEventKind, AuditOutcome};
 
 #[derive(Debug, Deserialize)]
 pub struct TokenForm {
@@ -24,7 +25,20 @@ pub async fn token(
     headers: HeaderMap,
     Form(form): Form<TokenForm>,
 ) -> Response {
+    let refused = |client_id: Option<&str>, actor: Option<&str>, reason: &str| {
+        let mut ev =
+            AuditEvent::new(AuditEventKind::TokenRefused, AuditOutcome::Denied).reason(reason);
+        if let Some(cid) = client_id {
+            ev = ev.client_id(cid);
+        }
+        if let Some(act) = actor {
+            ev = ev.actor(act);
+        }
+        audit::emit(ev);
+    };
+
     let Some((client_id, client_secret)) = parse_basic(&headers) else {
+        refused(None, None, "missing_client_auth");
         return oauth_error(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
@@ -32,6 +46,7 @@ pub async fn token(
         );
     };
     if client_id != state.client.client_id || !state.client.secret_matches(&client_secret) {
+        refused(Some(&client_id), None, "invalid_client_credentials");
         return oauth_error(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
@@ -39,6 +54,7 @@ pub async fn token(
         );
     }
     if form.grant_type != "authorization_code" {
+        refused(Some(&client_id), None, "unsupported_grant_type");
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
@@ -46,9 +62,11 @@ pub async fn token(
         );
     }
     let Some(code) = form.code.as_deref() else {
+        refused(Some(&client_id), None, "missing_code");
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "code required");
     };
     let Some(redirect_uri) = form.redirect_uri.as_deref() else {
+        refused(Some(&client_id), None, "missing_redirect_uri");
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -58,21 +76,28 @@ pub async fn token(
     let auth_code = match state.take_code(code) {
         Ok(Some(c)) => c,
         Ok(None) => {
+            refused(Some(&client_id), None, "invalid_or_expired_code");
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
                 "code invalid or expired",
-            )
+            );
         }
         Err(_) => {
+            refused(Some(&client_id), None, "store_error");
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "could not redeem the code",
-            )
+            );
         }
     };
     if auth_code.client_id != client_id || auth_code.redirect_uri != redirect_uri {
+        refused(
+            Some(&client_id),
+            Some(&auth_code.account_id),
+            "client_or_redirect_mismatch",
+        );
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -87,6 +112,11 @@ pub async fn token(
         .as_deref()
         .is_some_and(|v| pkce::verifier_matches(v, &auth_code.code_challenge));
     if !verified {
+        refused(
+            Some(&client_id),
+            Some(&auth_code.account_id),
+            "pkce_verification_failed",
+        );
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -106,13 +136,21 @@ pub async fn token(
     match issued {
         Ok(true) => {}
         // The session ended (logout) between issuing the code and now.
-        Ok(false) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "session ended"),
+        Ok(false) => {
+            refused(
+                Some(&client_id),
+                Some(&auth_code.account_id),
+                "session_ended",
+            );
+            return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "session ended");
+        }
         Err(_) => {
+            refused(Some(&client_id), Some(&auth_code.account_id), "store_error");
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "could not save the access token",
-            )
+            );
         }
     }
 
@@ -123,9 +161,22 @@ pub async fn token(
     ) {
         Ok(t) => t,
         Err(err) => {
+            refused(
+                Some(&client_id),
+                Some(&auth_code.account_id),
+                "signing_error",
+            );
             return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &err);
         }
     };
+
+    audit::emit(
+        AuditEvent::new(AuditEventKind::TokenIssued, AuditOutcome::Success)
+            .actor(&auth_code.account_id)
+            .client_id(&auth_code.client_id)
+            .scope(&auth_code.scope)
+            .kid(state.signing_kid()),
+    );
 
     Json(json!({
         "access_token": access_token,

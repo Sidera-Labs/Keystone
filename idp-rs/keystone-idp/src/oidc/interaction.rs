@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use super::session::{append_cookie, current_session, session_cookie};
 use super::state::{expires_in, random_token, AppState, AuthCode, Interaction, TTL_CODE};
+use crate::audit::{self, AuditEvent, AuditEventKind, AuditOutcome};
 use crate::cookies::{read_cookie, tokens_match, CookieSpec};
 use crate::csrf::{csrf_cookie, csrf_token_matches, issue_csrf_token, read_csrf_cookie};
 use crate::throttle::login_keys;
@@ -170,11 +171,21 @@ pub async fn post_login(
         );
     }
 
-    let keys = login_keys(&client_ip(&state, &headers, peer), &form.username);
+    let ip = client_ip(&state, &headers, peer);
+    let submitted_username = form.username.trim().to_string();
+    let keys = login_keys(&ip, &form.username);
     // Reserve the attempt before the (slow) password check, so a concurrent
     // burst counts against the limit immediately.
     let admitted = state.throttle_begin(&keys);
     if let Err(retry_after) = admitted {
+        audit::emit(
+            AuditEvent::new(AuditEventKind::LoginThrottled, AuditOutcome::Denied)
+                .actor(&submitted_username)
+                .ip(&ip)
+                .client_id(&interaction.client_id)
+                .reason("throttled")
+                .retry_after_secs(retry_after),
+        );
         let minutes = retry_after.div_ceil(60);
         let mut res = retry(
             StatusCode::TOO_MANY_REQUESTS,
@@ -194,8 +205,25 @@ pub async fn post_login(
             .ok()
             .flatten();
 
-    state.throttle_finish(&keys, account_id.is_some());
+    let locked_secs = state.throttle_finish(&keys, account_id.is_some());
     let Some(account_id) = account_id else {
+        audit::emit(
+            AuditEvent::new(AuditEventKind::LoginFailure, AuditOutcome::Failure)
+                .actor(&submitted_username)
+                .ip(&ip)
+                .client_id(&interaction.client_id)
+                .reason("invalid_credentials"),
+        );
+        if let Some(secs) = locked_secs {
+            audit::emit(
+                AuditEvent::new(AuditEventKind::LoginLockout, AuditOutcome::Denied)
+                    .actor(&submitted_username)
+                    .ip(&ip)
+                    .client_id(&interaction.client_id)
+                    .reason("max_failures_exceeded")
+                    .retry_after_secs(secs),
+            );
+        }
         // One message for a bad username and a bad password alike.
         return retry(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
@@ -206,6 +234,12 @@ pub async fn post_login(
     let Ok(session) = state.replace_session(previous.as_ref(), &account_id) else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
     };
+    audit::emit(
+        AuditEvent::new(AuditEventKind::LoginSuccess, AuditOutcome::Success)
+            .actor(&account_id)
+            .ip(&ip)
+            .client_id(&interaction.client_id),
+    );
     let mut res = redirect_with_code(&state, &interaction, &account_id, &session.id);
     append_cookie(
         &mut res,

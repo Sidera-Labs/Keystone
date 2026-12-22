@@ -3028,4 +3028,150 @@ mod parity_tests {
             "expected ks_session cleared on /auth, got {set_cookies2:?}"
         );
     }
+
+    #[tokio::test]
+    async fn audit_events_cover_lifecycle_lockout_and_leak_no_secrets() {
+        use crate::audit::TestCapture;
+
+        let cap = TestCapture::start();
+        let state = test_state();
+        let mut b = Browser::new(&state);
+
+        // 1. Five failed logins -> 5 login.failure + 1 alertable login.lockout,
+        //    6th attempt -> login.throttled.
+        let wrong_pw = "wrong-secret-password-999";
+        let res = b.get(AUTH).await;
+        let loc = location(&res);
+        let page = b.get(&loc).await;
+        let mut csrf = csrf_from(&body_text(page).await);
+        let login_path = format!("{loc}/login");
+        for attempt in 0..6 {
+            let form = format!("csrf_token={csrf}&username=alice&password={wrong_pw}");
+            let post = b.post_form(&login_path, &form).await;
+            if attempt < 5 {
+                assert_eq!(post.status(), StatusCode::UNAUTHORIZED);
+            } else {
+                assert_eq!(post.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+            csrf = csrf_from(&body_text(post).await);
+        }
+
+        let lock_raw = cap.take_raw();
+        let lock_events: Vec<Value> = lock_raw
+            .iter()
+            .map(|s| serde_json::from_str(s).expect("valid audit json"))
+            .collect();
+        assert_eq!(
+            lock_events
+                .iter()
+                .filter(|e| e["event"] == "login.failure")
+                .count(),
+            5
+        );
+        let lockouts: Vec<&Value> = lock_events
+            .iter()
+            .filter(|e| e["event"] == "login.lockout")
+            .collect();
+        assert_eq!(
+            lockouts.len(),
+            1,
+            "expected exactly one alertable lockout event"
+        );
+        assert_eq!(lockouts[0]["outcome"], "denied");
+        assert!(lockouts[0]["retry_after_secs"].as_u64().unwrap() >= 60);
+        assert_eq!(
+            lock_events
+                .iter()
+                .filter(|e| e["event"] == "login.throttled")
+                .count(),
+            1
+        );
+        for raw in &lock_raw {
+            assert!(
+                !raw.contains(wrong_pw),
+                "wrong password leaked in audit: {raw}"
+            );
+            assert!(!raw.contains(&csrf), "csrf token leaked in audit: {raw}");
+        }
+
+        // 2. Fresh state: login.success, token.refused, and token.issued —
+        //    assert no password, code, verifier, client secret, or tokens leak.
+        let state2 = test_state();
+        let mut b2 = Browser::new(&state2);
+        let callback = b2.sign_in().await;
+        let code = code_from(&callback);
+        let session_cookie = b2.jar.get("ks_session").cloned().unwrap_or_default();
+
+        // Refused token (bad client secret).
+        let bad_secret = "not-the-real-client-secret-xyz";
+        let refused_res = crate::app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header("authorization", basic(bad_secret))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused_res.status(), StatusCode::UNAUTHORIZED);
+
+        // Issued token (valid credentials + PKCE).
+        let ok_res = crate::app(state2.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header("authorization", basic("ci-test-client-secret"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={code}&redirect_uri=http://localhost:8080/callback&code_verifier={VERIFIER}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        let tok_json = body_json(ok_res).await;
+        let access_token = tok_json["access_token"].as_str().unwrap().to_string();
+        let id_token = tok_json["id_token"].as_str().unwrap().to_string();
+
+        let flow_raw = cap.take_raw();
+        let flow_events: Vec<Value> = flow_raw
+            .iter()
+            .map(|s| serde_json::from_str(s).expect("valid audit json"))
+            .collect();
+        assert!(flow_events
+            .iter()
+            .any(|e| e["event"] == "login.success" && e["actor"] == "usr_alice"));
+        assert!(flow_events
+            .iter()
+            .any(|e| e["event"] == "token.refused" && e["reason"] == "invalid_client_credentials"));
+        assert!(flow_events.iter().any(|e| e["event"] == "token.issued"
+            && e["actor"] == "usr_alice"
+            && e["kid"].is_string()));
+
+        let forbidden = [
+            PASSWORD,
+            bad_secret,
+            "ci-test-client-secret",
+            &code,
+            VERIFIER,
+            &access_token,
+            &id_token,
+            &session_cookie,
+        ];
+        for raw in &flow_raw {
+            for secret in &forbidden {
+                assert!(
+                    !secret.is_empty() && !raw.contains(secret),
+                    "secret leaked into audit event: {raw}"
+                );
+            }
+        }
+    }
 }
