@@ -198,6 +198,10 @@ impl OidcRuntime {
             config.auth_rate_window_secs,
             AUTH_RATE_MAX_IPS,
         );
+        let throttle = Throttle::with_secret(keys.throttle_key);
+        if let Err(err) = throttle.migrate_plaintext(&store) {
+            tracing::warn!(%err, "failed to migrate plaintext login_throttle rows");
+        }
         Ok(Self {
             config,
             client,
@@ -207,7 +211,7 @@ impl OidcRuntime {
             signing_jwk,
             public_jwks,
             store: Mutex::new(store),
-            throttle: Mutex::new(Throttle::default()),
+            throttle: Mutex::new(throttle),
             auth_rate: Mutex::new(auth_rate),
         })
     }
