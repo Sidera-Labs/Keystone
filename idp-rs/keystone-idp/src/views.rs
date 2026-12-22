@@ -50,7 +50,7 @@ const STYLE: &str = r#"    :root { color-scheme: dark; }
       box-sizing: border-box;
       padding: 10px 12px;
       border-radius: 8px;
-      border: 1px solid #334155;
+      border: 1px solid #64748b;
       background: #0f1419;
       color: inherit;
     }
@@ -76,7 +76,11 @@ const STYLE: &str = r#"    :root { color-scheme: dark; }
       margin-top: 12px;
       background: transparent;
       color: #e7ecf3;
-      border: 1px solid #334155;
+      border: 1px solid #64748b;
+    }
+    :focus-visible {
+      outline: 2px solid #6ee7b7;
+      outline-offset: 2px;
     }"#;
 
 fn layout(title: &str, body: &str) -> String {
@@ -336,5 +340,19 @@ port (for example <code>ssh -L 8080:127.0.0.1:&lt;port&gt; &lt;host&gt;</code>) 
         assert_eq!(percent_encode("a b"), "a%20b");
         assert_eq!(percent_encode("x&y=z"), "x%26y%3Dz");
         assert_eq!(percent_encode("ok-._~"), "ok-._~");
+    }
+
+    // #10: WCAG 2.2 AA 1.4.11 non-text contrast and 2.4.7/2.4.11/2.4.13 focus.
+    #[test]
+    fn style_meets_contrast_and_focus_spec() {
+        assert_eq!(STYLE.matches("border: 1px solid #64748b;").count(), 2);
+        assert!(!STYLE.contains("#334155"));
+        assert!(STYLE.contains(":focus-visible {"));
+        assert!(STYLE.contains("outline: 2px solid #6ee7b7;"));
+        assert!(STYLE.contains("outline-offset: 2px;"));
+        // Rendered pages carry the same stylesheet.
+        let html = login_page("abc", "t", None);
+        assert!(html.contains("border: 1px solid #64748b;"));
+        assert!(html.contains("outline: 2px solid #6ee7b7;"));
     }
 }
