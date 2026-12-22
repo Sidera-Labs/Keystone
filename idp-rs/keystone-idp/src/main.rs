@@ -23,6 +23,15 @@ fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(2).collect();
         return keystone_idp::key_cli::run(&args);
     }
+    // `keystone-idp backup|restore …`: online-consistent DATA_DIR backup/restore (#4).
+    if std::env::args().nth(1).as_deref() == Some("backup") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return keystone_idp::backup_cli::run_backup(&args);
+    }
+    if std::env::args().nth(1).as_deref() == Some("restore") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return keystone_idp::backup_cli::run_restore(&args);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))

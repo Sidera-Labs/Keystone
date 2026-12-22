@@ -391,6 +391,7 @@ docker-compose.yml       IdP on 127.0.0.1:3000, demo app on 127.0.0.1:8080
 docker-compose.tls.yml   Optional Caddy TLS overlay (3443 / 8443)
 Caddyfile                Reverse proxy config for that overlay
 docs/audit-events.md     Structured JSON audit event schema and lockout alert rules
+docs/backup-restore.md   Online SQLite backup, restore, and upgrade rollback runbook
 docs/deploy-tls.md       Real-domain TLS, proxy trust, and production ISSUER
 docs/key-rotation.md     RS256 signing-key rotation and overlap runbook
 ```

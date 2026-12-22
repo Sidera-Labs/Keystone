@@ -17,6 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 
+/// Current SQLite schema version stored in `PRAGMA user_version` (#4).
+pub const SCHEMA_VERSION: u32 = 1;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS oidc_state (
   kind       TEXT    NOT NULL,
@@ -130,8 +133,63 @@ impl StateDb {
     }
 
     fn init(conn: Connection) -> Result<Self, String> {
+        let current: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if current > SCHEMA_VERSION {
+            return Err(format!(
+                "state database schema version {current} is newer than this binary supports ({SCHEMA_VERSION}); restore the pre-upgrade backup before rolling back"
+            ));
+        }
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        if current < SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|e| e.to_string())?;
+        }
         Ok(Self { conn })
+    }
+
+    /// Recorded SQLite schema version (`PRAGMA user_version`).
+    pub fn schema_version(&self) -> Result<u32, String> {
+        self.conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Run SQLite `PRAGMA integrity_check` and verify it returns `"ok"`.
+    pub fn integrity_check(&self) -> Result<(), String> {
+        let result: String = self
+            .conn
+            .pragma_query_value(None, "integrity_check", |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if result == "ok" {
+            Ok(())
+        } else {
+            Err(format!("SQLite integrity_check failed: {result}"))
+        }
+    }
+
+    /// Take an online-consistent snapshot of this SQLite database using
+    /// `VACUUM INTO` (safe while running in WAL mode) and restrict its mode to
+    /// `0600` (#4).
+    pub fn backup_to(&self, dest: &Path) -> Result<(), String> {
+        if dest.exists() {
+            return Err(format!(
+                "backup destination already exists: {}",
+                dest.display()
+            ));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 backup path: {}", dest.display()))?;
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(|e| format!("SQLite online backup failed: {e}"))?;
+        restrict_permissions(dest);
+        Ok(())
     }
 
     pub fn put<T: Serialize>(
