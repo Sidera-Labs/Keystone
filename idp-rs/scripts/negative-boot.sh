@@ -155,6 +155,14 @@ run_expect_fail "mapped IPv6 range broader than IPv4 /8" '`::ffff:0:0/97` is bro
   KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='::ffff:0:0/97'
 
 # A legitimate list (compose address plus RFC1918 /8) must still boot.
+all_ipv4_slash8=$(seq -s, 0 255 | sed 's/\([0-9]\+\)/\1.0.0.0\/8/g')
+run_expect_fail "256 x IPv4 /8 entries cover every IPv4 address" 'allowlist covers every IPv4 address' \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES="$all_ipv4_slash8"
+
+mapped_ipv4_slash8=$(seq -s, 0 254 | sed 's/\([0-9]\+\)/\1.0.0.0\/8/g'),::ffff:255.0.0.0/104
+run_expect_fail "IPv4 /8 + mapped ::ffff:/104 cover every IPv4 address" 'allowlist covers every IPv4 address' \
+  KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES="$mapped_ipv4_slash8"
+
 run_expect_listen "compose address and 10.0.0.0/8 still boot" \
   KEYSTONE_DEV=0 KEYSTONE_DEMO_PASSWORD= DEMO_CLIENT_SECRET="$strong_secret" \
   KEYSTONE_TRUST_PROXY=1 KEYSTONE_TRUSTED_PROXIES='172.30.84.2,10.0.0.0/8'

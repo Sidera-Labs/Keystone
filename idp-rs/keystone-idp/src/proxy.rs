@@ -74,6 +74,38 @@ impl Cidr {
         Ok(Self { net, prefix })
     }
 
+    fn ipv4_range(&self) -> Option<(u32, u32)> {
+        match self.net {
+            IpAddr::V4(net) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - u32::from(self.prefix))
+                };
+                let start = u32::from(net) & mask;
+                let end = start | !mask;
+                Some((start, end))
+            }
+            IpAddr::V6(_) => None,
+        }
+    }
+
+    fn ipv6_range(&self) -> Option<(u128, u128)> {
+        match self.net {
+            IpAddr::V6(net) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - u32::from(self.prefix))
+                };
+                let start = u128::from(net) & mask;
+                let end = start | !mask;
+                Some((start, end))
+            }
+            IpAddr::V4(_) => None,
+        }
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         match (self.net, normalize(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -95,6 +127,54 @@ impl fmt::Display for Cidr {
     }
 }
 
+fn covers_all_ipv4(cidrs: &[Cidr]) -> bool {
+    let mut ranges: Vec<(u32, u32)> = cidrs.iter().filter_map(Cidr::ipv4_range).collect();
+    if ranges.is_empty() {
+        return false;
+    }
+    ranges.sort_unstable();
+    if ranges[0].0 != 0 {
+        return false;
+    }
+    let mut covered_end = ranges[0].1;
+    for &(start, end) in &ranges[1..] {
+        if covered_end == u32::MAX {
+            return true;
+        }
+        if start > covered_end.saturating_add(1) {
+            return false;
+        }
+        if end > covered_end {
+            covered_end = end;
+        }
+    }
+    covered_end == u32::MAX
+}
+
+fn covers_all_ipv6(cidrs: &[Cidr]) -> bool {
+    let mut ranges: Vec<(u128, u128)> = cidrs.iter().filter_map(Cidr::ipv6_range).collect();
+    if ranges.is_empty() {
+        return false;
+    }
+    ranges.sort_unstable();
+    if ranges[0].0 != 0 {
+        return false;
+    }
+    let mut covered_end = ranges[0].1;
+    for &(start, end) in &ranges[1..] {
+        if covered_end == u128::MAX {
+            return true;
+        }
+        if start > covered_end.saturating_add(1) {
+            return false;
+        }
+        if end > covered_end {
+            covered_end = end;
+        }
+    }
+    covered_end == u128::MAX
+}
+
 /// `::ffff:a.b.c.d` → `a.b.c.d`, so one client has one throttle key and one
 /// allowlist entry matches it however the socket reports it.
 pub fn normalize(ip: IpAddr) -> IpAddr {
@@ -111,12 +191,22 @@ impl TrustedProxies {
     /// that trusts every address (`/0`), or one broader than /8 (IPv4,
     /// including IPv4-mapped) or /32 (IPv6), is an error: no partial list.
     pub fn parse(value: &str) -> Result<Self, String> {
-        value
+        let cidrs = value
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|e| !e.is_empty())
             .map(Cidr::parse)
-            .collect::<Result<Vec<_>, _>>()
-            .map(Self)
+            .collect::<Result<Vec<_>, _>>()?;
+        if covers_all_ipv4(&cidrs) {
+            return Err(
+                "allowlist covers every IPv4 address; list only the reverse proxy".into(),
+            );
+        }
+        if covers_all_ipv6(&cidrs) {
+            return Err(
+                "allowlist covers every IPv6 address; list only the reverse proxy".into(),
+            );
+        }
+        Ok(Self(cidrs))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -519,5 +609,68 @@ mod tests {
             let h = hdr(&[("x-forwarded-host", ok)]);
             assert_eq!(p.forwarded_host(proxy, &h).as_deref(), Some(ok), "{ok}");
         }
+    }
+
+    #[test]
+    fn refuses_256_ipv4_slash8_entries_covering_all_ipv4() {
+        let all_slash8: Vec<String> = (0u16..=255).map(|o| format!("{o}.0.0.0/8")).collect();
+        let err = TrustedProxies::parse(&all_slash8.join(",")).unwrap_err();
+        assert!(err.contains("covers every"), "{err}");
+        assert!(err.contains("IPv4"), "{err}");
+
+        // Out-of-order, overlapping, and IPv4-mapped entries together covering all IPv4.
+        let mut mixed: Vec<String> = (0u16..=253).rev().map(|o| format!("{o}.0.0.0/8")).collect();
+        mixed.push("10.0.0.0/16".into()); // duplicate/overlap
+        mixed.push("254.0.0.0/9".into());
+        mixed.push("254.128.0.0/9".into());
+        mixed.push("::ffff:255.0.0.0/104".into());
+        let err = TrustedProxies::parse(&mixed.join(",")).unwrap_err();
+        assert!(err.contains("covers every"), "{err}");
+        assert!(err.contains("IPv4"), "{err}");
+
+        // Missing one /8 (255 of 256) is a partial allowlist and still parses.
+        let partial: Vec<String> = (0u16..=254).map(|o| format!("{o}.0.0.0/8")).collect();
+        assert!(TrustedProxies::parse(&partial.join(",")).is_ok());
+
+        // Typical valid allowlist still parses.
+        assert!(TrustedProxies::parse("172.30.84.2,10.0.0.0/8").is_ok());
+    }
+
+    #[test]
+    fn full_space_coverage_helpers_handle_v4_and_v6_splits() {
+        let c = |addr: &str, prefix: u8| Cidr {
+            net: normalize(ip(addr)),
+            prefix,
+        };
+
+        // Single full-space CIDRs.
+        assert!(covers_all_ipv4(&[c("0.0.0.0", 0)]));
+        assert!(covers_all_ipv6(&[c("::", 0)]));
+
+        // /1 splits.
+        assert!(covers_all_ipv4(&[c("0.0.0.0", 1), c("128.0.0.0", 1)]));
+        assert!(covers_all_ipv6(&[c("::", 1), c("8000::", 1)]));
+
+        // Overlapping / adjacent multi-CIDR IPv6 covering.
+        assert!(covers_all_ipv6(&[
+            c("8000::", 2),
+            c("::", 2),
+            c("c000::", 3),
+            c("2000::", 3), // overlaps ::/2
+            c("4000::", 2),
+            c("e000::", 3),
+        ]));
+
+        // Partial IPv6 ranges (gap in middle, missing start, missing end).
+        assert!(!covers_all_ipv6(&[c("::", 2), c("8000::", 1)]));
+        assert!(!covers_all_ipv6(&[c("4000::", 2), c("8000::", 1)]));
+        assert!(!covers_all_ipv6(&[
+            c("::", 1),
+            c("8000::", 2),
+            c("c000::", 3),
+            c("e000::", 4),
+        ]));
+        assert!(!covers_all_ipv6(&[c("2001:db8::", 32)]));
+        assert!(!covers_all_ipv4(&[c("10.0.0.0", 8), c("172.30.84.2", 32)]));
     }
 }
