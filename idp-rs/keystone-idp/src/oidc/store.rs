@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 
 /// Current SQLite schema version stored in `PRAGMA user_version` (#4).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS oidc_state (
@@ -54,6 +54,17 @@ CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
   PRIMARY KEY (account_id, code_hash)
 );
 CREATE INDEX IF NOT EXISTS mfa_recovery_account ON mfa_recovery_codes (account_id);
+CREATE TABLE IF NOT EXISTS mfa_webauthn (
+  credential_id  TEXT    PRIMARY KEY,
+  account_id     TEXT    NOT NULL,
+  label          TEXT    NOT NULL,
+  alg            INTEGER NOT NULL,
+  public_key_der BLOB    NOT NULL,
+  sign_count     INTEGER NOT NULL,
+  created_at     INTEGER NOT NULL,
+  last_used_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS mfa_webauthn_account ON mfa_webauthn (account_id);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +76,7 @@ pub enum Kind {
     MfaEnrollment,
     MfaRecoveryView,
     AccountMfa,
+    WebAuthnChallenge,
 }
 
 impl Kind {
@@ -77,6 +89,7 @@ impl Kind {
             Kind::MfaEnrollment => "mfa_enrollment",
             Kind::MfaRecoveryView => "mfa_recovery_view",
             Kind::AccountMfa => "account_mfa",
+            Kind::WebAuthnChallenge => "webauthn_challenge",
         }
     }
 }
@@ -799,6 +812,142 @@ impl StateDb {
             )
             .map(drop)
             .map_err(mfa_failed)
+    }
+
+    // --- WebAuthn credentials (#2) ---
+
+    pub fn webauthn_insert(&self, cred: &crate::webauthn::WebAuthnCredential) -> StoreResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO mfa_webauthn
+                   (credential_id, account_id, label, alg, public_key_der, sign_count, created_at, last_used_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &cred.credential_id,
+                    &cred.account_id,
+                    &cred.label,
+                    cred.alg,
+                    &cred.public_key_der,
+                    i64::from(cred.sign_count),
+                    cred.created_at as i64,
+                    cred.last_used_at.map(|v| v as i64),
+                ],
+            )
+            .map(drop)
+            .map_err(mfa_failed)
+    }
+
+    pub fn webauthn_list_for_account(
+        &self,
+        account_id: &str,
+    ) -> StoreResult<Vec<crate::webauthn::WebAuthnCredential>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT credential_id, account_id, label, alg, public_key_der, sign_count, created_at, last_used_at
+                 FROM mfa_webauthn
+                 WHERE account_id = ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(mfa_failed)?;
+        let rows = stmt
+            .query_map(params![account_id], |r| {
+                Ok(crate::webauthn::WebAuthnCredential {
+                    credential_id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    label: r.get(2)?,
+                    alg: r.get(3)?,
+                    public_key_der: r.get(4)?,
+                    sign_count: r.get::<_, i64>(5)?.max(0) as u32,
+                    created_at: r.get::<_, i64>(6)?.max(0) as u64,
+                    last_used_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                })
+            })
+            .map_err(mfa_failed)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(mfa_failed)?);
+        }
+        Ok(out)
+    }
+
+    pub fn webauthn_get(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+    ) -> StoreResult<Option<crate::webauthn::WebAuthnCredential>> {
+        self.conn
+            .query_row(
+                "SELECT credential_id, account_id, label, alg, public_key_der, sign_count, created_at, last_used_at
+                 FROM mfa_webauthn
+                 WHERE account_id = ?1 AND credential_id = ?2",
+                params![account_id, credential_id],
+                |r| {
+                    Ok(crate::webauthn::WebAuthnCredential {
+                        credential_id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        label: r.get(2)?,
+                        alg: r.get(3)?,
+                        public_key_der: r.get(4)?,
+                        sign_count: r.get::<_, i64>(5)?.max(0) as u32,
+                        created_at: r.get::<_, i64>(6)?.max(0) as u64,
+                        last_used_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                    })
+                },
+            )
+            .optional()
+            .map_err(mfa_failed)
+    }
+
+    pub fn webauthn_has_any(&self, account_id: &str) -> StoreResult<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM mfa_webauthn WHERE account_id = ?1 LIMIT 1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(mfa_failed)?;
+        Ok(exists.is_some())
+    }
+
+    /// Atomically update `sign_count` if strictly greater (or both 0 when the
+    /// authenticator does not implement counters). Returns `false` on replay.
+    pub fn webauthn_update_sign_count(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+        new_sign_count: u32,
+        last_used_at: u64,
+    ) -> StoreResult<bool> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE mfa_webauthn
+                 SET sign_count = ?1, last_used_at = ?2
+                 WHERE account_id = ?3 AND credential_id = ?4
+                   AND (?1 > sign_count OR (sign_count = 0 AND ?1 = 0))",
+                params![
+                    i64::from(new_sign_count),
+                    last_used_at as i64,
+                    account_id,
+                    credential_id
+                ],
+            )
+            .map_err(mfa_failed)?;
+        Ok(changed == 1)
+    }
+
+    pub fn webauthn_delete(&self, account_id: &str, credential_id: &str) -> StoreResult<bool> {
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM mfa_webauthn WHERE account_id = ?1 AND credential_id = ?2",
+                params![account_id, credential_id],
+            )
+            .map_err(mfa_failed)?;
+        Ok(deleted == 1)
     }
 }
 

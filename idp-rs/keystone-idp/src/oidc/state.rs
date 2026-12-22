@@ -190,6 +190,19 @@ pub struct PendingAccountMfa {
     pub expires_at: u64,
 }
 
+/// Short-lived single-use WebAuthn ceremony challenge (#2).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WebAuthnChallengeRecord {
+    pub id: String,
+    pub challenge: String,
+    pub account_id: String,
+    /// Bound to session_id (registration) or interaction_uid/account_mfa_id (auth).
+    pub scope_id: String,
+    /// `"register"` or `"auth"`.
+    pub purpose: String,
+    pub expires_at: u64,
+}
+
 /// Result of looking up an IdP session by cookie value (#9).
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -989,8 +1002,126 @@ impl OidcRuntime {
     }
     // --- MFA (TOTP + recovery codes, #2) ---
 
-    pub fn user_has_mfa(&self, account_id: &str) -> StoreResult<bool> {
+    pub fn user_has_totp(&self, account_id: &str) -> StoreResult<bool> {
         self.db().mfa_totp_is_enabled(account_id)
+    }
+
+    pub fn user_has_webauthn(&self, account_id: &str) -> StoreResult<bool> {
+        self.db().webauthn_has_any(account_id)
+    }
+
+    pub fn user_has_mfa(&self, account_id: &str) -> StoreResult<bool> {
+        let db = self.db();
+        Ok(db.mfa_totp_is_enabled(account_id)? || db.webauthn_has_any(account_id)?)
+    }
+
+    pub fn relying_party(&self) -> Result<crate::webauthn::RelyingParty, String> {
+        crate::webauthn::RelyingParty::from_issuer(&self.config.issuer)
+    }
+
+    pub fn webauthn_credentials(
+        &self,
+        account_id: &str,
+    ) -> StoreResult<Vec<crate::webauthn::WebAuthnCredential>> {
+        self.db().webauthn_list_for_account(account_id)
+    }
+
+    pub fn webauthn_create_challenge(
+        &self,
+        account_id: &str,
+        scope_id: &str,
+        purpose: &str,
+    ) -> StoreResult<WebAuthnChallengeRecord> {
+        let record = WebAuthnChallengeRecord {
+            id: random_token(),
+            challenge: random_token(),
+            account_id: account_id.to_string(),
+            scope_id: scope_id.to_string(),
+            purpose: purpose.to_string(),
+            expires_at: expires_in(300),
+        };
+        self.db().put(
+            Kind::WebAuthnChallenge,
+            &record.id,
+            &record,
+            None,
+            None,
+            record.expires_at,
+        )?;
+        Ok(record)
+    }
+
+    pub fn webauthn_take_challenge(
+        &self,
+        id: &str,
+    ) -> StoreResult<Option<WebAuthnChallengeRecord>> {
+        self.db().take(Kind::WebAuthnChallenge, id)
+    }
+
+    pub fn webauthn_register_credential(
+        &self,
+        account_id: &str,
+        label: &str,
+        verified: crate::webauthn::VerifiedRegistration,
+    ) -> StoreResult<crate::webauthn::WebAuthnCredential> {
+        let clean_label = label.trim();
+        let label = if clean_label.is_empty() {
+            "Security key".to_string()
+        } else {
+            clean_label.chars().take(64).collect()
+        };
+        let cred = crate::webauthn::WebAuthnCredential {
+            credential_id: verified.credential_id,
+            account_id: account_id.to_string(),
+            label,
+            alg: verified.alg,
+            public_key_der: verified.public_key_der,
+            sign_count: verified.sign_count,
+            created_at: now_ms(),
+            last_used_at: None,
+        };
+        self.db().webauthn_insert(&cred)?;
+        Ok(cred)
+    }
+
+    pub fn webauthn_verify_assertion(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+        expected_challenge: &str,
+        client_data_b64url: &str,
+        authenticator_data_b64url: &str,
+        signature_b64url: &str,
+    ) -> Result<bool, String> {
+        let rp = self.relying_party()?;
+        let db = self.db();
+        let Some(cred) = db
+            .webauthn_get(account_id, credential_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        let new_sign_count = match crate::webauthn::verify_authentication(
+            &rp,
+            expected_challenge,
+            &cred,
+            client_data_b64url,
+            authenticator_data_b64url,
+            signature_b64url,
+        ) {
+            Ok(cnt) => cnt,
+            Err(_) => return Ok(false),
+        };
+        db.webauthn_update_sign_count(account_id, credential_id, new_sign_count, now_ms())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn webauthn_delete_credential(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+    ) -> StoreResult<bool> {
+        self.db().webauthn_delete(account_id, credential_id)
     }
 
     pub fn verify_totp_for_user(&self, account_id: &str, code: &str) -> StoreResult<bool> {

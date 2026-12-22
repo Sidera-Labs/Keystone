@@ -318,20 +318,169 @@ pub fn logout_success_page(client_name: Option<&str>) -> String {
 /// strict `script-src 'self'` CSP (no inline scripts). Everything works without JS.
 pub const MFA_JS: &str = r#"(function () {
   "use strict";
-  document.addEventListener("click", function (ev) {
-    var btn = ev.target && ev.target.closest && ev.target.closest("[data-copy-target]");
-    if (!btn || !navigator.clipboard) return;
-    var targetId = btn.getAttribute("data-copy-target");
-    var el = targetId && document.getElementById(targetId);
+
+  function b64urlToBuf(s) {
+    var pad = "=".repeat((4 - (s.length % 4)) % 4);
+    var b64 = (s + pad).replace(/-/g, "+").replace(/_/g, "/");
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  function bufToB64url(buf) {
+    var bytes = new Uint8Array(buf);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/+/g, "-").replace(///g, "_").replace(/=+$/, "");
+  }
+
+  function setStatus(id, msg) {
+    var el = document.getElementById(id);
     if (!el) return;
-    var text = (el.getAttribute("data-copy-value") || el.textContent || "").trim();
-    if (!text) return;
-    navigator.clipboard.writeText(text).then(function () {
-      var orig = btn.getAttribute("data-orig-label") || btn.textContent;
-      btn.setAttribute("data-orig-label", orig);
-      btn.textContent = "Copied";
-      setTimeout(function () { btn.textContent = orig; }, 2000);
-    }).catch(function () {});
+    el.textContent = msg;
+    el.hidden = !msg;
+  }
+
+  document.addEventListener("click", function (ev) {
+    var copyBtn = ev.target && ev.target.closest && ev.target.closest("[data-copy-target]");
+    if (copyBtn && navigator.clipboard) {
+      var targetId = copyBtn.getAttribute("data-copy-target");
+      var el = targetId && document.getElementById(targetId);
+      if (!el) return;
+      var text = (el.getAttribute("data-copy-value") || el.textContent || "").trim();
+      if (!text) return;
+      navigator.clipboard.writeText(text).then(function () {
+        var orig = copyBtn.getAttribute("data-orig-label") || copyBtn.textContent;
+        copyBtn.setAttribute("data-orig-label", orig);
+        copyBtn.textContent = "Copied";
+        setTimeout(function () { copyBtn.textContent = orig; }, 2000);
+      }).catch(function () {});
+      return;
+    }
+
+    var authBtn = ev.target && ev.target.closest && ev.target.closest("[data-webauthn-auth]");
+    if (authBtn) {
+      ev.preventDefault();
+      if (!window.PublicKeyCredential || !navigator.credentials) {
+        setStatus("webauthn-status", "Security keys are not supported in this browser. Use your authenticator app or recovery code below.");
+        return;
+      }
+      var optUrl = authBtn.getAttribute("data-webauthn-options");
+      var verUrl = authBtn.getAttribute("data-webauthn-verify");
+      var csrf = authBtn.getAttribute("data-csrf") || "";
+      setStatus("webauthn-status", "");
+      fetch(optUrl, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: JSON.stringify({ csrf_token: csrf })
+      })
+        .then(function (r) { if (!r.ok) throw new Error("Could not start security key verification."); return r.json(); })
+        .then(function (opts) {
+          var pubKey = {
+            challenge: b64urlToBuf(opts.challenge),
+            rpId: opts.rpId,
+            timeout: opts.timeout || 60000,
+            userVerification: opts.userVerification || "preferred",
+            allowCredentials: (opts.allowCredentials || []).map(function (c) {
+              return { type: "public-key", id: b64urlToBuf(c.id) };
+            })
+          };
+          return navigator.credentials.get({ publicKey: pubKey }).then(function (cred) {
+            return { challenge_id: opts.challenge_id, cred: cred };
+          });
+        })
+        .then(function (res) {
+          var cred = res.cred;
+          return fetch(verUrl, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+            body: JSON.stringify({
+              csrf_token: csrf,
+              challenge_id: res.challenge_id,
+              credential_id: bufToB64url(cred.rawId),
+              client_data_json: bufToB64url(cred.response.clientDataJSON),
+              authenticator_data: bufToB64url(cred.response.authenticatorData),
+              signature: bufToB64url(cred.response.signature)
+            })
+          });
+        })
+        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+        .then(function (out) {
+          if (!out.ok) throw new Error((out.body && out.body.error) || "Security key verification failed.");
+          if (out.body && out.body.redirect) window.location.assign(out.body.redirect);
+        })
+        .catch(function (err) {
+          setStatus("webauthn-status", (err && err.message) || "Security key verification failed. Try again or use a code below.");
+        });
+      return;
+    }
+
+    var regBtn = ev.target && ev.target.closest && ev.target.closest("[data-webauthn-register]");
+    if (regBtn) {
+      ev.preventDefault();
+      if (!window.PublicKeyCredential || !navigator.credentials) {
+        setStatus("webauthn-reg-status", "Security keys and passkeys are not supported in this browser.");
+        return;
+      }
+      var csrfReg = regBtn.getAttribute("data-csrf") || "";
+      var labelInput = document.getElementById("key-label");
+      var label = labelInput ? labelInput.value.trim() : "";
+      setStatus("webauthn-reg-status", "");
+      fetch("/account/mfa/webauthn/register/options", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfReg },
+        body: JSON.stringify({ csrf_token: csrfReg })
+      })
+        .then(function (r) { if (!r.ok) throw new Error("Could not start security key registration."); return r.json(); })
+        .then(function (opts) {
+          var pubKey = {
+            challenge: b64urlToBuf(opts.challenge),
+            rp: opts.rp,
+            user: {
+              id: b64urlToBuf(opts.user.id),
+              name: opts.user.name,
+              displayName: opts.user.displayName
+            },
+            pubKeyCredParams: opts.pubKeyCredParams,
+            timeout: opts.timeout || 60000,
+            attestation: "none",
+            authenticatorSelection: opts.authenticatorSelection,
+            excludeCredentials: (opts.excludeCredentials || []).map(function (c) {
+              return { type: "public-key", id: b64urlToBuf(c.id) };
+            })
+          };
+          return navigator.credentials.create({ publicKey: pubKey }).then(function (cred) {
+            return { challenge_id: opts.challenge_id, cred: cred };
+          });
+        })
+        .then(function (res) {
+          var cred = res.cred;
+          return fetch("/account/mfa/webauthn/register/verify", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfReg },
+            body: JSON.stringify({
+              csrf_token: csrfReg,
+              challenge_id: res.challenge_id,
+              label: label,
+              client_data_json: bufToB64url(cred.response.clientDataJSON),
+              attestation_object: bufToB64url(cred.response.attestationObject)
+            })
+          });
+        })
+        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+        .then(function (out) {
+          if (!out.ok) throw new Error((out.body && out.body.error) || "Security key registration failed.");
+          window.location.assign("/account/mfa");
+        })
+        .catch(function (err) {
+          setStatus("webauthn-reg-status", (err && err.message) || "Security key registration failed.");
+        });
+    }
   });
 })();
 "#;
@@ -376,6 +525,7 @@ pub fn mfa_challenge_page(
     switch_href: &str,
     csrf_token: &str,
     mode_recovery: bool,
+    webauthn_urls: Option<(&str, &str)>,
     error: Option<&str>,
 ) -> String {
     let error_summary = error.map(error_html).unwrap_or_default();
@@ -420,11 +570,25 @@ pub fn mfa_challenge_page(
         )
     };
 
+    let webauthn_block = match webauthn_urls {
+        Some((opt_url, ver_url)) => format!(
+            r#"<div class="webauthn-box">
+        <p id="webauthn-status" class="error" role="alert" hidden></p>
+        <button id="webauthn-auth-btn" type="button" data-webauthn-auth="1" data-webauthn-options="{opt}" data-webauthn-verify="{ver}" data-csrf="{csrf}">Use security key or passkey</button>
+        <p class="muted">Or verify with a code below:</p>
+      </div>"#,
+            opt = escape_html(opt_url),
+            ver = escape_html(ver_url),
+            csrf = escape_html(csrf_token),
+        ),
+        None => String::new(),
+    };
     let body = format!(
         r#"
       <h1>Two-step verification</h1>
       <p>{context_line}</p>
       {error_summary}
+      {webauthn_block}
       <form method="post" action="{action}">
         <input type="hidden" name="csrf_token" value="{csrf}">
         {mode_input}
@@ -439,7 +603,7 @@ pub fn mfa_challenge_page(
         switch_href = escape_html(switch_href),
         cancel = cancel_sign_out_form(cancel_action, csrf_token),
     );
-    layout("Two-step verification — Keystone", &body)
+    layout_with_mfa_script("Two-step verification — Keystone", &body)
 }
 
 /// Direct sign-in page for `/account/login` so users can manage MFA without
@@ -470,6 +634,7 @@ pub fn mfa_account_page(
     username: &str,
     totp_enabled: bool,
     recovery_count: usize,
+    webauthn_creds: &[crate::webauthn::WebAuthnCredential],
     csrf_token: &str,
     notice: Option<&str>,
 ) -> String {
@@ -508,7 +673,48 @@ pub fn mfa_account_page(
             cancel = cancel_sign_out_form("/account/logout", csrf_token),
         )
     };
-    layout("Two-step verification — Keystone", &main_section)
+    let webauthn_list = if webauthn_creds.is_empty() {
+        r#"<p class="muted">No security keys or passkeys registered yet.</p>"#.to_string()
+    } else {
+        let items: String = webauthn_creds
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"<li>
+            <strong>{label}</strong>
+            <form method="post" action="/account/mfa/webauthn/delete">
+              <input type="hidden" name="csrf_token" value="{csrf}">
+              <input type="hidden" name="credential_id" value="{cid}">
+              <button type="submit" class="secondary">Remove</button>
+            </form>
+          </li>"#,
+                    label = escape_html(&c.label),
+                    csrf = escape_html(csrf_token),
+                    cid = escape_html(&c.credential_id),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        format!(r#"<ul class="key-list">{items}</ul>"#)
+    };
+    let webauthn_section = format!(
+        r#"
+      <hr>
+      <h2>Security keys &amp; passkeys</h2>
+      <p class="muted">Use a hardware security key or platform passkey for phishing-resistant two-step verification.</p>
+      <p id="webauthn-reg-status" class="error" role="alert" hidden></p>
+      {webauthn_list}
+      <label for="key-label">Security key or passkey name</label>
+      <input id="key-label" name="label" maxlength="64" placeholder="e.g. YubiKey 5 or Laptop passkey">
+      <button type="button" class="secondary" data-webauthn-register="1" data-csrf="{csrf}">Add security key or passkey</button>
+    "#,
+        csrf = escape_html(csrf_token),
+    );
+    let combined = format!("{main_section}{webauthn_section}");
+    layout_with_mfa_script("Two-step verification — Keystone", &combined)
 }
 
 /// Step 2 of 3: scan QR code or enter manual secret, then verify first 6-digit code.
