@@ -2,7 +2,7 @@
 
 > **Security warning:** Keystone backups contain **private RS256 signing keys
 > (`jwks.json`)**, **cookie signing keys (`cookie-keys.txt`)**, **throttle HMAC
-> secrets (`throttle-key.txt`)**, and **user password hashes (`users.json`)**.
+> secrets (`throttle-key.txt`, `mfa-key.txt`)**, and **user password hashes (`users.json`)**.
 > Anyone with read access to a backup can forge ID tokens for any user and
 > attempt offline password cracking.
 >

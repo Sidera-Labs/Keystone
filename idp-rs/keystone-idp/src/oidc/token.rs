@@ -154,10 +154,12 @@ pub async fn token(
         }
     }
 
-    let id_token = match state.mint_id_token(
+    let id_token = match state.mint_id_token_with_auth(
         &auth_code.account_id,
         &auth_code.client_id,
         auth_code.nonce.as_deref(),
+        &auth_code.amr,
+        auth_code.acr.as_deref(),
     ) {
         Ok(t) => t,
         Err(err) => {

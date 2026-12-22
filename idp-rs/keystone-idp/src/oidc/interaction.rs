@@ -88,7 +88,7 @@ fn login_response(
     res
 }
 
-fn bound_to_this_browser(headers: &HeaderMap, binding: &str) -> bool {
+pub(super) fn bound_to_this_browser(headers: &HeaderMap, binding: &str) -> bool {
     tokens_match(&read_cookie(headers, BINDING_COOKIE), binding)
 }
 
@@ -228,6 +228,21 @@ pub async fn post_login(
         return retry(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
 
+    // If the account has MFA enabled, require the second factor before
+    // minting a session or authorization code (#2).
+    let has_mfa = match state.user_has_mfa(&account_id) {
+        Ok(v) => v,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED),
+    };
+    if has_mfa {
+        let mut pending = interaction;
+        pending.pending_account_id = Some(account_id);
+        if state.put_interaction(pending).is_err() {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
+        }
+        return Redirect::to(&format!("/interaction/{}/mfa", percent_encode(&uid))).into_response();
+    }
+
     // A sign-in always starts a new session; any earlier one in this browser
     // is dropped rather than reused (no session fixation).
     let previous = current_session(&state, &headers);
@@ -240,7 +255,14 @@ pub async fn post_login(
             .ip(&ip)
             .client_id(&interaction.client_id),
     );
-    let mut res = redirect_with_code(&state, &interaction, &account_id, &session.id);
+    let mut res = redirect_with_code(
+        &state,
+        &interaction,
+        &account_id,
+        &session.id,
+        &session.amr,
+        session.acr.as_deref(),
+    );
     append_cookie(
         &mut res,
         &session_cookie(&session.id, state.secure_cookies()),
@@ -255,6 +277,8 @@ pub(super) fn redirect_with_code(
     request: &Interaction,
     account_id: &str,
     session_id: &str,
+    amr: &[String],
+    acr: Option<&str>,
 ) -> Response {
     let code = random_token();
     let saved = state.put_code(AuthCode {
@@ -266,6 +290,8 @@ pub(super) fn redirect_with_code(
         nonce: request.nonce.clone(),
         code_challenge: request.code_challenge.clone(),
         session_id: session_id.to_string(),
+        amr: amr.to_vec(),
+        acr: acr.map(str::to_string),
         expires_at: expires_in(TTL_CODE),
     });
     if saved.is_err() {

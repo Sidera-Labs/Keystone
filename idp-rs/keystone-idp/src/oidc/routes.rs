@@ -16,6 +16,13 @@ use super::interaction::{
     binding_cookie, get_interaction, post_login, redirect_with_code, with_query,
 };
 use super::logout::{end_session_confirm, end_session_get, end_session_post, end_session_success};
+use super::mfa_routes::{
+    get_account_login, get_account_login_mfa, get_account_mfa, get_interaction_mfa,
+    get_mfa_disable, get_mfa_js, get_recovery_regenerate, get_recovery_view, get_totp_setup,
+    post_account_login, post_account_login_mfa, post_account_logout, post_interaction_mfa,
+    post_interaction_mfa_cancel, post_mfa_disable, post_recovery_confirm, post_recovery_regenerate,
+    post_totp_start, post_totp_verify,
+};
 use super::pkce;
 use super::session::{append_cookie, clear_session_cookie, current_session_lookup};
 use super::setup::{get_setup, post_setup, root};
@@ -36,6 +43,38 @@ pub fn oidc_router() -> Router<AppState> {
         .route("/me", get(userinfo))
         .route("/interaction/{uid}", get(get_interaction))
         .route("/interaction/{uid}/login", post(post_login))
+        .route(
+            "/interaction/{uid}/mfa",
+            get(get_interaction_mfa).post(post_interaction_mfa),
+        )
+        .route(
+            "/interaction/{uid}/mfa/cancel",
+            post(post_interaction_mfa_cancel),
+        )
+        .route("/assets/mfa.js", get(get_mfa_js))
+        .route(
+            "/account/login",
+            get(get_account_login).post(post_account_login),
+        )
+        .route(
+            "/account/login/mfa",
+            get(get_account_login_mfa).post(post_account_login_mfa),
+        )
+        .route("/account/logout", post(post_account_logout))
+        .route("/account/mfa", get(get_account_mfa))
+        .route("/account/mfa/totp/start", post(post_totp_start))
+        .route("/account/mfa/totp/setup", get(get_totp_setup))
+        .route("/account/mfa/totp/verify", post(post_totp_verify))
+        .route("/account/mfa/recovery", get(get_recovery_view))
+        .route("/account/mfa/recovery/confirm", post(post_recovery_confirm))
+        .route(
+            "/account/mfa/recovery/regenerate",
+            get(get_recovery_regenerate).post(post_recovery_regenerate),
+        )
+        .route(
+            "/account/mfa/disable",
+            get(get_mfa_disable).post(post_mfa_disable),
+        )
         .route("/session/end", get(end_session_get).post(end_session_post))
         .route("/session/end/confirm", post(end_session_confirm))
         .route("/session/end/success", get(end_session_success))
@@ -207,6 +246,7 @@ async fn authorize(
         code_challenge: q.code_challenge.unwrap_or_default(),
         binding,
         expires_at: expires_in(state.config.interaction_ttl_secs),
+        pending_account_id: None,
     };
 
     // Already signed in here: skip the login page (single sign-on), unless the
@@ -217,7 +257,14 @@ async fn authorize(
     if !prompts.contains(&"login") {
         if let SessionLookup::Active(mut session) = lookup {
             state.touch_session(&mut session);
-            return redirect_with_code(&state, &request, &session.account_id, &session.id);
+            return redirect_with_code(
+                &state,
+                &request,
+                &session.account_id,
+                &session.id,
+                &session.amr,
+                session.acr.as_deref(),
+            );
         }
     }
     if prompts.contains(&"none") {

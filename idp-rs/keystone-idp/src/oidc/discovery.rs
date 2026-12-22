@@ -20,12 +20,15 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Json<Value> 
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         "scopes_supported": ["openid", "profile", "email"],
+        "acr_values_supported": ["urn:keystone:acr:mfa"],
         "claims_supported": [
             "sub",
             "name",
             "preferred_username",
             "email",
-            "email_verified"
+            "email_verified",
+            "amr",
+            "acr"
         ],
     }))
 }
