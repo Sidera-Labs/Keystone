@@ -40,6 +40,10 @@ pub struct Config {
     /// at once; a new `/auth` that would add one past this gets 429 (#105).
     /// Default 10 000.
     pub pending_interactions_max: usize,
+    /// `KEYSTONE_SESSION_IDLE_SECS`: idle timeout in seconds for IdP sessions
+    /// (`ks_session`). Default 28 800 (8 hours); 0 and invalid values refuse
+    /// to boot (#9). Never extends past the 14-day absolute session lifetime.
+    pub session_idle_secs: u64,
 }
 
 impl Config {
@@ -65,6 +69,7 @@ impl Config {
         let interaction_ttl_secs = positive_env("KEYSTONE_INTERACTION_TTL_SECS", 600)?;
         let pending_interactions_max =
             positive_env("KEYSTONE_PENDING_INTERACTIONS_MAX", 10_000)? as usize;
+        let session_idle_secs = positive_env("KEYSTONE_SESSION_IDLE_SECS", 8 * 60 * 60)?;
 
         let demo_password = env::var("KEYSTONE_DEMO_PASSWORD").unwrap_or_default();
         let demo_client_secret = env::var("DEMO_CLIENT_SECRET").unwrap_or_default();
@@ -83,6 +88,7 @@ impl Config {
             auth_rate_window_secs,
             interaction_ttl_secs,
             pending_interactions_max,
+            session_idle_secs,
         })
     }
 }
@@ -281,6 +287,7 @@ mod tests {
             auth_rate_window_secs: 60,
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
+            session_idle_secs: 8 * 60 * 60,
         };
         let debug = format!("{cfg:?}");
         assert!(!debug.to_ascii_lowercase().contains("password"));

@@ -422,6 +422,7 @@ are on the record:
 | Transport | Plain HTTP on loopback only; non-loopback HTTP needs the labelled dev profile |
 | Container | Runs as unprivileged uid 1000; Rust built `--locked` from `Cargo.lock`, Node dependencies from a lockfile with `--ignore-scripts` |
 | Provider state | SQLite on the data volume at mode 0600; survives a restart |
+| Session idle timeout | `KEYSTONE_SESSION_IDLE_SECS` (default `28800`, 8 hours; `0` or invalid values refuse to boot). Activity on login or `/auth` SSO reuse slides the idle clock forward (written at most once per minute), never past the 14-day absolute lifetime. Expired sessions are deleted and `ks_session` is cleared; already-issued access tokens keep their own expiry. |
 | Proxy headers | Ignored unless `KEYSTONE_TRUST_PROXY=1` and the TCP peer is in `KEYSTONE_TRUSTED_PROXIES`; then the client is the rightmost `X-Forwarded-For` hop that is not a trusted proxy. The flag without the list refuses to boot. `/setup` never reads them. See [docs/deploy-tls.md](docs/deploy-tls.md#proxy-trust). |
 
 Not covered in v1: multi-factor authentication, account lockout notification,

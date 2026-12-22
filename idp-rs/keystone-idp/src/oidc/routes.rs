@@ -17,9 +17,11 @@ use super::interaction::{
 };
 use super::logout::{end_session_confirm, end_session_get, end_session_post, end_session_success};
 use super::pkce;
-use super::session::current_session;
+use super::session::{append_cookie, clear_session_cookie, current_session_lookup};
 use super::setup::{get_setup, post_setup, root};
-use super::state::{expires_in, random_token, AppState, Interaction, NewInteraction};
+use super::state::{
+    expires_in, random_token, AppState, Interaction, NewInteraction, SessionLookup,
+};
 use super::token::{revocation, token};
 
 pub fn oidc_router() -> Router<AppState> {
@@ -167,9 +169,13 @@ async fn authorize(
     // Already signed in here: skip the login page (single sign-on), unless the
     // client asked to re-authenticate. Consent is implicit for the one
     // first-party client, as in the JS `loadExistingGrant`.
-    let session = current_session(&state, &headers).filter(|_| !prompts.contains(&"login"));
-    if let Some(session) = session {
-        return redirect_with_code(&state, &request, &session.account_id, &session.id);
+    let lookup = current_session_lookup(&state, &headers);
+    let expired_session = matches!(lookup, SessionLookup::Expired);
+    if !prompts.contains(&"login") {
+        if let SessionLookup::Active(mut session) = lookup {
+            state.touch_session(&mut session);
+            return redirect_with_code(&state, &request, &session.account_id, &session.id);
+        }
     }
     if prompts.contains(&"none") {
         let mut params = vec![
@@ -179,7 +185,11 @@ async fn authorize(
         if let Some(s) = &request.state {
             params.push(("state", s));
         }
-        return Redirect::to(&with_query(&request.redirect_uri, &params)).into_response();
+        let mut res = Redirect::to(&with_query(&request.redirect_uri, &params)).into_response();
+        if expired_session {
+            append_cookie(&mut res, &clear_session_cookie(state.secure_cookies()));
+        }
+        return res;
     }
 
     let cookie = binding_cookie(
@@ -206,11 +216,15 @@ async fn authorize(
             .into_response();
         }
     }
-    (
+    let mut res = (
         [(header::SET_COOKIE, cookie)],
         Redirect::to(&format!("/interaction/{uid}")),
     )
-        .into_response()
+        .into_response();
+    if expired_session {
+        append_cookie(&mut res, &clear_session_cookie(state.secure_cookies()));
+    }
+    res
 }
 
 async fn userinfo(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {

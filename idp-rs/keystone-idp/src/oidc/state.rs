@@ -27,6 +27,8 @@ pub const TTL_CODE: u64 = 600;
 /// Client IPs tracked by the `/auth` rate limit at once.
 pub const AUTH_RATE_MAX_IPS: usize = 10_000;
 pub const TTL_SESSION: u64 = 14 * 24 * 60 * 60;
+/// Minimum interval between DB writes when updating a session's `last_active_at`.
+pub const SESSION_TOUCH_INTERVAL_MS: u64 = 60_000;
 
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -127,10 +129,25 @@ pub struct AccessTokenRecord {
 pub struct Session {
     pub id: String,
     pub account_id: String,
-    /// Epoch milliseconds.
+    /// Absolute expiry (epoch milliseconds). Never extended by activity.
     pub expires_at: u64,
+    /// Last activity time (epoch milliseconds) for idle timeout (#9).
+    #[serde(default)]
+    pub last_active_at: u64,
     /// Pending RP-initiated logout awaiting confirmation.
     pub logout: Option<LogoutRequest>,
+}
+
+/// Result of looking up an IdP session by cookie value (#9).
+#[derive(Clone)]
+pub enum SessionLookup {
+    /// No session cookie or unknown session id.
+    None,
+    /// Active session within both idle timeout and absolute 14-day lifetime.
+    Active(Session),
+    /// Session existed but exceeded idle timeout or absolute lifetime; its row
+    /// has been deleted and callers should clear `ks_session`.
+    Expired,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -386,14 +403,75 @@ impl OidcRuntime {
         self.replace_session(None, account_id)
     }
 
-    /// Live session whose account still exists.
+    /// Live session whose account still exists (not idle- or absolute-expired).
     pub fn get_session(&self, id: &str) -> Option<Session> {
-        if id.is_empty() {
-            return None;
+        match self.lookup_session(id) {
+            SessionLookup::Active(session) => Some(session),
+            SessionLookup::None | SessionLookup::Expired => None,
         }
-        let session: Session = self.db().get(Kind::Session, id)?;
-        self.user_claims(&session.account_id)?;
-        Some(session)
+    }
+
+    /// Look up a session at the current wall-clock time, deleting expired rows (#9).
+    pub fn lookup_session(&self, id: &str) -> SessionLookup {
+        self.lookup_session_at(id, now_ms())
+    }
+
+    /// Look up a session at `now` (epoch ms). If it exceeded either the idle
+    /// timeout (`KEYSTONE_SESSION_IDLE_SECS`) or the 14-day absolute cap,
+    /// delete its row (leaving already-issued access tokens to their own
+    /// expiry) and return `SessionLookup::Expired`.
+    pub fn lookup_session_at(&self, id: &str, now: u64) -> SessionLookup {
+        if id.is_empty() {
+            return SessionLookup::None;
+        }
+        let db = self.db();
+        let Some(session) = db.get_raw::<Session>(Kind::Session, id) else {
+            return SessionLookup::None;
+        };
+        let idle_ms = self.config.session_idle_secs.saturating_mul(1000);
+        let last_active = if session.last_active_at == 0 {
+            session.expires_at.saturating_sub(TTL_SESSION * 1000)
+        } else {
+            session.last_active_at
+        };
+        if now >= session.expires_at || now.saturating_sub(last_active) > idle_ms {
+            let _ = db.delete(Kind::Session, &session.id);
+            return SessionLookup::Expired;
+        }
+        drop(db);
+        if self.user_claims(&session.account_id).is_none() {
+            return SessionLookup::None;
+        }
+        SessionLookup::Active(session)
+    }
+
+    /// Record session activity (sliding idle clock), writing to the DB at most
+    /// once per minute per session and never extending `expires_at` (#9).
+    /// Returns `true` if a DB write was performed.
+    pub fn touch_session(&self, session: &mut Session) -> bool {
+        self.touch_session_at(session, now_ms())
+    }
+
+    pub fn touch_session_at(&self, session: &mut Session, now: u64) -> bool {
+        if now >= session.expires_at {
+            return false;
+        }
+        if session.last_active_at != 0
+            && now.saturating_sub(session.last_active_at) < SESSION_TOUCH_INTERVAL_MS
+        {
+            return false;
+        }
+        session.last_active_at = now;
+        self.db()
+            .put(
+                Kind::Session,
+                &session.id,
+                session,
+                None,
+                None,
+                session.expires_at,
+            )
+            .is_ok()
     }
 
     /// Sign-in: a fresh session replaces whatever this browser had, in one
@@ -405,10 +483,12 @@ impl OidcRuntime {
         previous: Option<&Session>,
         account_id: &str,
     ) -> StoreResult<Session> {
+        let now = now_ms();
         let session = Session {
             id: random_token(),
             account_id: account_id.to_string(),
-            expires_at: expires_in(TTL_SESSION),
+            expires_at: now + TTL_SESSION * 1000,
+            last_active_at: now,
             logout: None,
         };
         let db = self.db();
@@ -552,6 +632,20 @@ impl OidcRuntime {
             })
         })
         .unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn save_session_for_test(&self, session: &Session) {
+        self.db()
+            .put(
+                Kind::Session,
+                &session.id,
+                session,
+                None,
+                None,
+                session.expires_at,
+            )
+            .unwrap();
     }
 
     /// Tests: fail writes to one table only (see `StateDb::refuse_table_writes`).
