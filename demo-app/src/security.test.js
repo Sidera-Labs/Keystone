@@ -24,3 +24,21 @@ test('development permits lab secret but never empty', () => {
   assert.doesNotThrow(() => assertClientSecret('local-demo-secret', true));
   for (const dev of [true, false]) assert.throws(() => assertClientSecret('', dev));
 });
+
+// Header values are checked directly; the live responses are covered by the
+// end-to-end scripts.
+import { SECURITY_HEADERS, securityHeaders } from './security.js';
+
+test('security headers: nosniff, no framing, no referrer, no-store', () => {
+  assert.equal(SECURITY_HEADERS['X-Content-Type-Options'], 'nosniff');
+  assert.match(SECURITY_HEADERS['Content-Security-Policy'], /frame-ancestors 'none'/);
+  assert.match(SECURITY_HEADERS['Content-Security-Policy'], /default-src 'none'/);
+  assert.equal(SECURITY_HEADERS['Referrer-Policy'], 'no-referrer');
+  assert.equal(SECURITY_HEADERS['Cache-Control'], 'no-store');
+
+  const sent = {};
+  let called = false;
+  securityHeaders({}, { setHeader: (k, v) => { sent[k] = v; } }, () => { called = true; });
+  assert.deepEqual(sent, { ...SECURITY_HEADERS });
+  assert.equal(called, true);
+});

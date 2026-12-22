@@ -4,6 +4,25 @@ Notable changes to Keystone. Newest first.
 
 ## Unreleased
 
+### Post-release QA fixes
+
+- `scripts/oidc-walkthrough.sh` defaults `ISSUER` to `http://localhost:3000`,
+  the IdP's default, instead of `http://127.0.0.1:3000`. The login page is
+  tied to the browser by a host-only cookie, so the old default followed the
+  `localhost` redirect from `/auth` onto `127.0.0.1`, lost the cookie and
+  failed with "No csrf_token on the login page".
+- The demo app sends `Content-Security-Policy` (with `frame-ancestors
+  'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`
+  and `Cache-Control: no-store` on every response, matching the IdP's pages.
+- Docs: the "Run without Docker" example sets `KEYSTONE_DEV=1` (production
+  mode refuses a plain-http `ISSUER` and the example lab password), the
+  manual walkthrough says to stay on one host, `idp-rs/README.md` no longer
+  links to an issue that does not exist in this repository, and
+  `SECURITY.md` no longer describes the repository as private.
+- The IdP startup log no longer says "JS idp/ remains compose default".
+- Dependabot no longer proposes odd-numbered (non-LTS) Node.js majors such
+  as `node:25-alpine` for the demo app image.
+
 ### CI hardening: cargo-deny, semgrep and gitleaks (#107, part B)
 
 - New `idp-rs/deny.toml` for cargo-deny: licenses limited to an explicit

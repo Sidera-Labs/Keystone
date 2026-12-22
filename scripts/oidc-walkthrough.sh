@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # OIDC authorization-code walkthrough against a running Keystone IdP.
-# Requires curl and python3. Token signing stays in oidc-provider/jose.
+# Requires curl and python3.
 # Password and client secret come from env — never shipped placeholders.
 set -euo pipefail
 
-ISSUER="${ISSUER:-http://127.0.0.1:3000}"
+# Default to the IdP's default ISSUER host. The login page is bound to the
+# browser that started /auth by a host-only cookie, so mixing localhost and
+# 127.0.0.1 loses it and the login page answers 400.
+ISSUER="${ISSUER:-http://localhost:3000}"
 CLIENT_ID="${CLIENT_ID:-keystone-demo}"
 CLIENT_SECRET="${DEMO_CLIENT_SECRET:-${CLIENT_SECRET:-}}"
 REDIRECT_URI="${REDIRECT_URI:-http://localhost:8080/callback}"
@@ -176,4 +179,4 @@ echo "== UserInfo"
 curl -sS -H "Authorization: Bearer $ACCESS_TOKEN" "$USERINFO_ENDPOINT" | python_json
 
 echo
-echo "Done. The ID token is signed by oidc-provider via jose; this script only shows the token endpoint JSON."
+echo "Done. The ID token is signed by the IdP's JWKS key; this script only shows the token endpoint JSON."

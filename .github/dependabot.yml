@@ -18,6 +18,13 @@ updates:
     directory: /demo-app
     schedule:
       interval: weekly
+    ignore:
+      # Node.js odd-numbered majors (23, 25, 27, ...) are never LTS and reach
+      # end of life about six months after release. Stay on an LTS line (22,
+      # 24, 26); moving to the next LTS major is a deliberate manual bump.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+        versions: ["23.x", "25.x", "27.x", "29.x"]
 
   - package-ecosystem: cargo
     directory: /idp-rs

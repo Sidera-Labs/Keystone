@@ -218,6 +218,7 @@ The IdP needs a Rust toolchain; the demo app needs Node.js 22+. See
 ```bash
 export KEYSTONE_DEMO_PASSWORD='your-lab-password'
 export DEMO_CLIENT_SECRET='your-lab-secret'   # or KEYSTONE_DEV=1 with local-demo-secret
+export KEYSTONE_DEV=1   # local lab: production mode refuses a plain-http ISSUER
 
 # terminal 1 -- the IdP
 cd idp-rs
@@ -265,7 +266,11 @@ export KEYSTONE_DEMO_PASSWORD='your-lab-password'
 bash scripts/oidc-walkthrough.sh
 ```
 
-or step through the authorization-code flow by hand. Use `127.0.0.1` and the password you set — not `changeme`.
+or step through the authorization-code flow by hand. Stay on one host for the
+whole flow (`localhost`, the default `ISSUER`; the helper defaults to it too),
+because the login page is tied to the browser by a host-only cookie and
+switching between `localhost` and `127.0.0.1` loses it. Use the password you
+set, not `changeme`.
 
 ### 1. Discovery
 

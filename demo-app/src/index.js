@@ -10,7 +10,7 @@ import {
   usesSecureCookies,
 } from './session-cookie.js';
 
-import { assertClientSecret, isDevProfile } from './security.js';
+import { assertClientSecret, isDevProfile, securityHeaders } from './security.js';
 
 assertClientSecret(process.env.CLIENT_SECRET || '');
 
@@ -135,6 +135,7 @@ async function getConfig() {
 
 const app = express();
 app.disable('x-powered-by');
+app.use(securityHeaders);
 
 app.get('/healthz', (_req, res) => {
   res.json({ ok: true, service: 'keystone-demo-app', issuer: issuer.href });

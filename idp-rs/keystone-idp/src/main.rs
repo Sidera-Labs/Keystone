@@ -114,7 +114,7 @@ async fn run(state: Arc<OidcRuntime>) -> Result<(), Box<dyn std::error::Error>> 
         issuer = %state.config.issuer,
         port = state.config.port,
         dev = state.config.dev,
-        "keystone-idp (rust) listening; JS idp/ remains compose default"
+        "keystone-idp listening"
     );
 
     // Expired rows are already misses on read; this keeps the file small.

@@ -14,10 +14,8 @@ vulnerability reports.
 We will acknowledge reports and work on a fix on a timeline that matches
 the severity. There is no formal SLA.
 
-Maintainers: private vulnerability reporting has to be enabled in the
-repository's security settings for the public report form to appear.
-Until the repository is public, treat incoming reports as private and use
-a GitHub Security Advisory (draft or published) as the working channel.
+Maintainers: private vulnerability reporting is enabled on this repository,
+so the **Report a vulnerability** form is available.
 
 ## Supported versions
 
