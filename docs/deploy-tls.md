@@ -144,7 +144,10 @@ keystone-idp boot refused: KEYSTONE_TRUSTED_PROXIES: `0.0.0.0/1` is broader than
 That closes the gap where a split such as `0.0.0.0/1,128.0.0.0/1` (or
 `::/1,8000::/1`) covered a whole family without a literal `/0`. An
 IPv4-mapped range is checked after mapping, so `::ffff:0:0/97` is an IPv4
-/1 and is refused the same way. `10.0.0.0/8` and a single proxy address
+/1 and is refused the same way. In addition, boot is refused when the
+allowlist entries **together** cover all of IPv4 (after `::ffff:`
+normalization, such as listing all 256 `/8` blocks) or all of IPv6.
+`10.0.0.0/8` and a single proxy address
 such as `172.30.84.2` are fine. Before #84 the flag alone trusted the
 leftmost `X-Forwarded-For` from any peer; upgrades that set it must add a
 list that meets this limit.
