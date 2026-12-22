@@ -82,6 +82,7 @@ mod parity_tests {
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
             session_idle_secs: 8 * 60 * 60,
+            key_overlap_secs: crate::keys::DEFAULT_OVERLAP_SECS,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -1663,6 +1664,7 @@ mod parity_tests {
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
             session_idle_secs: 8 * 60 * 60,
+            key_overlap_secs: crate::keys::DEFAULT_OVERLAP_SECS,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -2896,6 +2898,7 @@ mod parity_tests {
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
             session_idle_secs: 300, // 5 minutes
+            key_overlap_secs: crate::keys::DEFAULT_OVERLAP_SECS,
         };
         let state = Arc::new(
             OidcRuntime::new(
@@ -3173,5 +3176,173 @@ mod parity_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn signing_key_rotation_overlap_retirement_and_local_only_gate() {
+        use crate::audit::TestCapture;
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let state = test_state();
+        let app_router = crate::app(state.clone());
+
+        // 1. Mint ID token #1 under keystone-v1.
+        let tok1 = state
+            .mint_id_token("usr_alice", "keystone-demo", Some("n1"))
+            .unwrap();
+        let hdr1 = josekit::jwt::decode_header(&tok1).unwrap();
+        assert_eq!(
+            hdr1.claim("kid").and_then(|v| v.as_str()),
+            Some("keystone-v1")
+        );
+
+        // 2. Non-local and forwarded requests to /admin/keys/rotate are refused (403).
+        let remote_req = Request::builder()
+            .method("POST")
+            .uri("/admin/keys/rotate")
+            .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 10], 43210))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app_router
+                .clone()
+                .oneshot(remote_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let forwarded_req = Request::builder()
+            .method("POST")
+            .uri("/admin/keys/rotate")
+            .header("x-forwarded-for", "198.51.100.10")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43210))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app_router
+                .clone()
+                .oneshot(forwarded_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Local POST /admin/keys/rotate rotates to keystone-v2 and emits audit event.
+        let cap = TestCapture::start();
+        let local_req = Request::builder()
+            .method("POST")
+            .uri("/admin/keys/rotate?overlap_secs=3600")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 43210))))
+            .body(Body::empty())
+            .unwrap();
+        let rot_res = app_router.clone().oneshot(local_req).await.unwrap();
+        assert_eq!(rot_res.status(), StatusCode::OK);
+        let rot_body = body_json(rot_res).await;
+        assert_eq!(rot_body["old_kid"], "keystone-v1");
+        assert_eq!(rot_body["new_kid"], "keystone-v2");
+        assert_eq!(rot_body["overlap_secs"], 3600);
+        let events = cap.take_events();
+        assert!(events.iter().any(|e| {
+            e["event"] == "key.rotated"
+                && e["old_kid"] == "keystone-v1"
+                && e["new_kid"] == "keystone-v2"
+        }));
+
+        // 4. Mint ID token #2 under keystone-v2.
+        let tok2 = state
+            .mint_id_token("usr_alice", "keystone-demo", Some("n2"))
+            .unwrap();
+        let hdr2 = josekit::jwt::decode_header(&tok2).unwrap();
+        assert_eq!(
+            hdr2.claim("kid").and_then(|v| v.as_str()),
+            Some("keystone-v2")
+        );
+
+        // Helper: verify a token against GET /jwks by matching kid.
+        let verify_against_jwks = |jwks: &Value, token: &str| -> bool {
+            let Ok(h) = josekit::jwt::decode_header(token) else {
+                return false;
+            };
+            let Some(kid) = h.claim("kid").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            let Some(keys) = jwks["keys"].as_array() else {
+                return false;
+            };
+            let Some(jwk_val) = keys.iter().find(|k| k["kid"].as_str() == Some(kid)) else {
+                return false;
+            };
+            let Ok(jwk) = josekit::jwk::Jwk::from_bytes(serde_json::to_vec(jwk_val).unwrap())
+            else {
+                return false;
+            };
+            let Ok(v) = josekit::jws::RS256.verifier_from_jwk(&jwk) else {
+                return false;
+            };
+            josekit::jwt::decode_with_verifier(token, &v).is_ok()
+        };
+
+        // 5. During overlap: /jwks has both keys, no private fields, and BOTH tokens verify.
+        let jwks_overlap_res = app_router
+            .clone()
+            .oneshot(Request::builder().uri("/jwks").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let jwks_overlap = body_json(jwks_overlap_res).await;
+        assert_eq!(jwks_overlap["keys"].as_array().unwrap().len(), 2);
+        for k in jwks_overlap["keys"].as_array().unwrap() {
+            for priv_field in ["d", "p", "q", "dp", "dq", "qi", "oth", "ks_retire_at"] {
+                assert!(
+                    k.get(priv_field).is_none(),
+                    "private field {priv_field} exposed"
+                );
+            }
+        }
+        assert!(
+            verify_against_jwks(&jwks_overlap, &tok1),
+            "old token must verify during overlap"
+        );
+        assert!(
+            verify_against_jwks(&jwks_overlap, &tok2),
+            "new token must verify during overlap"
+        );
+        assert_eq!(
+            state.id_token_hint_audience(&tok1),
+            Ok("keystone-demo".into())
+        );
+        assert_eq!(
+            state.id_token_hint_audience(&tok2),
+            Ok("keystone-demo".into())
+        );
+
+        // 6. After retirement: keystone-v1 drops from /jwks; tok1 fails, tok2 still verifies.
+        state.set_key_retire_at_for_test("keystone-v1", 1);
+        assert_eq!(state.prune_retired_keys(), 1);
+        let jwks_after_res = app_router
+            .clone()
+            .oneshot(Request::builder().uri("/jwks").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let jwks_after = body_json(jwks_after_res).await;
+        let keys_after = jwks_after["keys"].as_array().unwrap();
+        assert_eq!(keys_after.len(), 1);
+        assert_eq!(keys_after[0]["kid"], "keystone-v2");
+        assert!(
+            !verify_against_jwks(&jwks_after, &tok1),
+            "retired token must fail verification"
+        );
+        assert!(
+            verify_against_jwks(&jwks_after, &tok2),
+            "new token must still verify"
+        );
+        assert!(state.id_token_hint_audience(&tok1).is_err());
+        assert_eq!(
+            state.id_token_hint_audience(&tok2),
+            Ok("keystone-demo".into())
+        );
     }
 }

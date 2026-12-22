@@ -14,6 +14,27 @@ use serde_json::Value;
 
 const STABLE_KID: &str = "keystone-v1";
 const RSA_BITS: u32 = 2048;
+/// Default overlap window when rotating RS256 signing keys (24 hours).
+pub const DEFAULT_OVERLAP_SECS: u64 = 86_400;
+/// Internal metadata field on previous keys in `jwks.json`; stripped from
+/// `GET /jwks` just like private RSA parameters.
+pub const RETIRE_AT_FIELD: &str = "ks_retire_at";
+
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Result of a signing-key rotation (safe to log and return over local admin HTTP).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RotationOutcome {
+    pub old_kid: Option<String>,
+    pub new_kid: String,
+    pub overlap_secs: u64,
+    pub active_kids: Vec<String>,
+}
 
 /// Error loading or persisting key material.
 #[derive(Debug)]
@@ -63,6 +84,107 @@ impl JwksDocument {
             .first()
             .and_then(|k| k.get("kid"))
             .and_then(|v| v.as_str())
+    }
+
+    /// Next monotonic `kid` (`keystone-v1` -> `keystone-v2` -> ...).
+    pub fn next_kid(&self) -> String {
+        let max_v = self
+            .keys
+            .iter()
+            .filter_map(|k| k.get("kid").and_then(Value::as_str))
+            .filter_map(|kid| kid.strip_prefix("keystone-v"))
+            .filter_map(|num| num.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        format!("keystone-v{}", max_v.saturating_add(1))
+    }
+
+    /// Rotate in a fresh RS256 signing key at index 0. Existing keys stay for
+    /// `overlap_secs` (or are retired immediately when `overlap_secs == 0`).
+    pub fn rotate(
+        &mut self,
+        overlap_secs: u64,
+        now_secs: u64,
+    ) -> Result<RotationOutcome, KeysError> {
+        let old_kid = self.signing_kid().map(ToString::to_string);
+        let new_kid = self.next_kid();
+
+        let mut new_jwk = Jwk::generate_rsa_key(RSA_BITS)?;
+        new_jwk.set_key_use("sig");
+        new_jwk.set_algorithm("RS256");
+        new_jwk.set_key_id(&new_kid);
+        let new_val = serde_json::to_value(&new_jwk)?;
+
+        let retire_at = now_secs.saturating_add(overlap_secs);
+        let mut retained = Vec::with_capacity(self.keys.len() + 1);
+        retained.push(new_val);
+
+        for (idx, mut key) in std::mem::take(&mut self.keys).into_iter().enumerate() {
+            if idx == 0 {
+                if overlap_secs == 0 {
+                    continue;
+                }
+                if let Some(obj) = key.as_object_mut() {
+                    obj.insert(RETIRE_AT_FIELD.into(), Value::from(retire_at));
+                }
+                retained.push(key);
+            } else {
+                let keep = key
+                    .get(RETIRE_AT_FIELD)
+                    .and_then(Value::as_u64)
+                    .is_none_or(|ts| ts > now_secs);
+                if keep {
+                    retained.push(key);
+                }
+            }
+        }
+
+        self.keys = retained;
+        let active_kids = self
+            .keys
+            .iter()
+            .filter_map(|k| {
+                k.get("kid")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .collect();
+
+        Ok(RotationOutcome {
+            old_kid,
+            new_kid,
+            overlap_secs,
+            active_kids,
+        })
+    }
+
+    /// Remove any non-active keys whose `ks_retire_at <= now_secs`. Never drops
+    /// the active signing key at index 0. Returns the removed `kid`s.
+    pub fn prune_retired(&mut self, now_secs: u64) -> Vec<String> {
+        if self.keys.len() <= 1 {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.keys.len());
+        for (idx, key) in std::mem::take(&mut self.keys).into_iter().enumerate() {
+            if idx == 0 {
+                kept.push(key);
+                continue;
+            }
+            let expired = key
+                .get(RETIRE_AT_FIELD)
+                .and_then(Value::as_u64)
+                .is_some_and(|ts| ts <= now_secs);
+            if expired {
+                if let Some(kid) = key.get("kid").and_then(Value::as_str) {
+                    removed.push(kid.to_string());
+                }
+            } else {
+                kept.push(key);
+            }
+        }
+        self.keys = kept;
+        removed
     }
 }
 
@@ -213,20 +335,75 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Public JWKS document (strips private RSA fields) for `GET /jwks`.
-pub fn public_jwks_document(jwks: &JwksDocument) -> Result<serde_json::Value, KeysError> {
+/// Public JWKS document (strips private RSA fields and internal rotation
+/// metadata, and omits keys retired at or before `now_secs`) for `GET /jwks`.
+pub fn public_jwks_document_at(
+    jwks: &JwksDocument,
+    now_secs: u64,
+) -> Result<serde_json::Value, KeysError> {
     let mut keys = Vec::with_capacity(jwks.keys.len());
-    for key in &jwks.keys {
+    for (idx, key) in jwks.keys.iter().enumerate() {
+        if idx > 0
+            && key
+                .get(RETIRE_AT_FIELD)
+                .and_then(Value::as_u64)
+                .is_some_and(|ts| ts <= now_secs)
+        {
+            continue;
+        }
         let mut map = key
             .as_object()
             .cloned()
             .ok_or_else(|| KeysError("JWKS key is not an object".into()))?;
-        for private in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+        for private in ["d", "p", "q", "dp", "dq", "qi", "oth", RETIRE_AT_FIELD] {
             map.remove(private);
         }
         keys.push(serde_json::Value::Object(map));
     }
     Ok(serde_json::json!({ "keys": keys }))
+}
+
+/// Public JWKS document at the current wall-clock time.
+pub fn public_jwks_document(jwks: &JwksDocument) -> Result<serde_json::Value, KeysError> {
+    public_jwks_document_at(jwks, now_unix_secs())
+}
+
+/// Write `jwks.json` atomically (temp file + rename) with mode `0o600`.
+pub fn write_signing_jwks_atomic(file_path: &Path, jwks: &JwksDocument) -> Result<(), KeysError> {
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut temp = file_path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    write_private_file(&temp, &format!("{}\n", serde_json::to_string_pretty(jwks)?))?;
+    fs::rename(&temp, file_path)?;
+    Ok(())
+}
+
+/// Rotate the signing key in `file_path` atomically (mode `0o600`).
+pub fn rotate_signing_jwks(
+    file_path: &Path,
+    overlap_secs: u64,
+    now_secs: u64,
+) -> Result<(JwksDocument, RotationOutcome), KeysError> {
+    let mut jwks = load_or_create_signing_jwks(file_path)?;
+    let outcome = jwks.rotate(overlap_secs, now_secs)?;
+    write_signing_jwks_atomic(file_path, &jwks)?;
+    Ok((jwks, outcome))
+}
+
+/// Prune retired keys from `file_path` atomically (mode `0o600`).
+pub fn prune_signing_jwks(
+    file_path: &Path,
+    now_secs: u64,
+) -> Result<(JwksDocument, Vec<String>), KeysError> {
+    let mut jwks = load_or_create_signing_jwks(file_path)?;
+    let removed = jwks.prune_retired(now_secs);
+    if !removed.is_empty() {
+        write_signing_jwks_atomic(file_path, &jwks)?;
+    }
+    Ok((jwks, removed))
 }
 
 fn write_private_file(path: &Path, contents: &str) -> Result<(), KeysError> {
@@ -339,5 +516,62 @@ mod tests {
         assert_eq!(first, second);
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn rotate_keeps_old_key_during_overlap_then_retires_with_mode_600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwks.json");
+        let initial = load_or_create_signing_jwks(&path).unwrap();
+        assert_eq!(initial.signing_kid(), Some("keystone-v1"));
+
+        let t0 = 1_700_000_000;
+        let (rotated, outcome) = rotate_signing_jwks(&path, 3600, t0).unwrap();
+        assert_eq!(outcome.old_kid.as_deref(), Some("keystone-v1"));
+        assert_eq!(outcome.new_kid, "keystone-v2");
+        assert_eq!(outcome.active_kids, vec!["keystone-v2", "keystone-v1"]);
+        assert_eq!(rotated.signing_kid(), Some("keystone-v2"));
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // During overlap: both keys exposed publicly, zero private or metadata fields.
+        let pub_during = public_jwks_document_at(&rotated, t0 + 1800).unwrap();
+        let pub_keys = pub_during["keys"].as_array().unwrap();
+        assert_eq!(pub_keys.len(), 2);
+        assert_eq!(pub_keys[0]["kid"], "keystone-v2");
+        assert_eq!(pub_keys[1]["kid"], "keystone-v1");
+        for k in pub_keys {
+            for forbidden in ["d", "p", "q", "dp", "dq", "qi", "oth", RETIRE_AT_FIELD] {
+                assert!(
+                    k.get(forbidden).is_none(),
+                    "leaked {forbidden} in public JWKS"
+                );
+            }
+        }
+
+        // After overlap ends: old key omitted from public JWKS and pruned from disk.
+        let pub_after = public_jwks_document_at(&rotated, t0 + 3600).unwrap();
+        let after_keys = pub_after["keys"].as_array().unwrap();
+        assert_eq!(after_keys.len(), 1);
+        assert_eq!(after_keys[0]["kid"], "keystone-v2");
+
+        let (pruned, removed) = prune_signing_jwks(&path, t0 + 3600).unwrap();
+        assert_eq!(removed, vec!["keystone-v1"]);
+        assert_eq!(pruned.keys.len(), 1);
+        assert_eq!(pruned.signing_kid(), Some("keystone-v2"));
+        let mode_after = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600);
+    }
+
+    #[test]
+    fn zero_overlap_retires_previous_key_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwks.json");
+        load_or_create_signing_jwks(&path).unwrap();
+        let (rotated, outcome) = rotate_signing_jwks(&path, 0, 1_700_000_000).unwrap();
+        assert_eq!(outcome.old_kid.as_deref(), Some("keystone-v1"));
+        assert_eq!(outcome.new_kid, "keystone-v2");
+        assert_eq!(outcome.active_kids, vec!["keystone-v2"]);
+        assert_eq!(rotated.keys.len(), 1);
     }
 }

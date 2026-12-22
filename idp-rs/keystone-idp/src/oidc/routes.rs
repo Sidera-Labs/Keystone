@@ -42,6 +42,49 @@ pub fn oidc_router() -> Router<AppState> {
         .route("/token/revocation", post(revocation))
         .route("/", get(root))
         .route("/setup", get(get_setup).post(post_setup))
+        .route("/admin/keys/rotate", post(rotate_keys))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RotateKeysQuery {
+    overlap_secs: Option<u64>,
+}
+
+/// Local-only live signing-key rotation endpoint (#3).
+/// Enforces the exact same loopback-only + no-forwarding-headers gate as `/setup`.
+async fn rotate_keys(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<RotateKeysQuery>,
+) -> Response {
+    let peer_ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let has_forwarded = ["x-forwarded-for", "forwarded", "x-real-ip"]
+        .iter()
+        .any(|h| headers.contains_key(*h));
+    let from_trusted_proxy = peer_ip.is_some_and(|ip| state.config.trusted_proxies.contains(ip));
+    if !state.is_local(peer_ip) || has_forwarded || from_trusted_proxy {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "forbidden", "error_description": "local-only operator endpoint" })),
+        )
+            .into_response();
+    }
+    match state.rotate_signing_key(query.overlap_secs, "http") {
+        Ok(outcome) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(outcome),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "server_error", "error_description": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn authorize(

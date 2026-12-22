@@ -64,6 +64,7 @@ mod tests {
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
             session_idle_secs: 8 * 60 * 60,
+            key_overlap_secs: crate::keys::DEFAULT_OVERLAP_SECS,
         };
         let mut client = ClientConfig::from_env();
         client.client_secret = "ci-test-client-secret".into();

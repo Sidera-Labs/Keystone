@@ -18,6 +18,11 @@ fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(2).collect();
         return keystone_idp::user_cli::run(&args);
     }
+    // `keystone-idp key …`: local-only signing-key management (#3).
+    if std::env::args().nth(1).as_deref() == Some("key") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return keystone_idp::key_cli::run(&args);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
