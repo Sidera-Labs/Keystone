@@ -17,3 +17,21 @@ export function assertClientSecret(secret, dev = isDevProfile()) {
     throw new Error('CLIENT_SECRET is weak: production requires 32 non-whitespace characters and 8 distinct characters');
   }
 }
+
+// Response headers for every demo-app response, matching the IdP's pages:
+// no framing, no sniffing, no referrer, and nothing cached (pages can show
+// ID token claims). The policy allows only the inline <style> in the layout.
+export const SECURITY_HEADERS = Object.freeze({
+  'Content-Security-Policy':
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+});
+
+export function securityHeaders(_req, res, next) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+  next();
+}

@@ -1,6 +1,6 @@
 # `idp-rs` — Keystone IdP (Rust)
 
-The Keystone IdP, epic [#15](https://github.com/Sidera-Labs/Keystone/issues/15): boot gates, keys, users, the authorization-code flow, the login UI, IdP sessions, RP-initiated logout, token revocation and first-run setup. It is the one Keystone IdP; the original JavaScript implementation has been retired. The parenthetical "JS parity" / "port of …" notes below record where each piece came from.
+The Keystone IdP (the JavaScript-to-Rust rewrite): boot gates, keys, users, the authorization-code flow, the login UI, IdP sessions, RP-initiated logout, token revocation and first-run setup. It is the one Keystone IdP; the original JavaScript implementation has been retired. The parenthetical "JS parity" / "port of …" notes below record where each piece came from.
 
 ## Layout
 
@@ -44,6 +44,10 @@ cd idp-rs
 cargo test -p keystone-idp
 cargo run -p keystone-idp
 # GET http://localhost:3000/healthz
+#
+# A plain `cargo run` uses production defaults and refuses to boot without
+# `DEMO_CLIENT_SECRET` (and refuses a plain-http `ISSUER`). For a local lab, use
+# the "Run locally" commands under e2e scripts below, which set `KEYSTONE_DEV=1`.
 ```
 
 ## CI
