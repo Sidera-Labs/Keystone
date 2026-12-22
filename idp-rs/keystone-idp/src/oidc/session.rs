@@ -6,7 +6,7 @@ use axum::{
     response::Response,
 };
 
-use super::state::{AppState, Session, TTL_SESSION};
+use super::state::{AppState, Session, SessionLookup, TTL_SESSION};
 use crate::cookies::{read_cookie, CookieSpec};
 
 pub const SESSION_COOKIE: &str = "ks_session";
@@ -38,6 +38,12 @@ pub fn clear_session_cookie(secure: bool) -> String {
 /// The live session this browser presents, if any.
 pub fn current_session(state: &AppState, headers: &HeaderMap) -> Option<Session> {
     state.get_session(&read_cookie(headers, SESSION_COOKIE))
+}
+
+/// Look up the browser's session, distinguishing expired sessions so callers
+/// can clear `ks_session` (#9).
+pub fn current_session_lookup(state: &AppState, headers: &HeaderMap) -> SessionLookup {
+    state.lookup_session(&read_cookie(headers, SESSION_COOKIE))
 }
 
 pub fn append_cookie(res: &mut Response, cookie: &str) {

@@ -162,6 +162,21 @@ impl StateDb {
             .map_err(|e| failed(kind, e))
     }
 
+    /// Record by kind and id regardless of `expires_at`, so callers can
+    /// distinguish an expired record (to delete it and clear its cookie) from
+    /// an unknown id.
+    pub fn get_raw<T: DeserializeOwned>(&self, kind: Kind, id: &str) -> Option<T> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT payload FROM oidc_state WHERE kind = ?1 AND id = ?2",
+                params![kind.as_str(), id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional();
+        decode(kind, row)
+    }
+
     /// Live record, or None if missing or expired.
     pub fn get<T: DeserializeOwned>(&self, kind: Kind, id: &str) -> Option<T> {
         let row = self

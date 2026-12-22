@@ -81,6 +81,7 @@ mod parity_tests {
             auth_rate_window_secs: 60,
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
+            session_idle_secs: 8 * 60 * 60,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -1661,6 +1662,7 @@ mod parity_tests {
             auth_rate_window_secs: 60,
             interaction_ttl_secs: 600,
             pending_interactions_max: 10_000,
+            session_idle_secs: 8 * 60 * 60,
         };
         let client = ClientConfig {
             client_id: "keystone-demo".into(),
@@ -2863,5 +2865,167 @@ mod parity_tests {
         let mut browser = Browser::new(&state);
         let uid = browser.start(&auth_url("scope=openid%20profile")).await;
         assert_eq!(state.get_interaction(&uid).unwrap().scope, "openid profile");
+    }
+
+    #[test]
+    fn session_idle_timeout_touch_debounce_and_absolute_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let users_path = dir.path().join("users.json");
+        std::fs::write(
+            &users_path,
+            r#"[{"id":"usr_alice","username":"alice","email":"alice@example.test","name":"Alice Example","email_verified":true}]"#,
+        )
+        .unwrap();
+        let keys = {
+            let _env = crate::keys::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("COOKIE_KEYS");
+            load_key_material(dir.path()).unwrap()
+        };
+        let users = load_users(&users_path, PASSWORD).unwrap();
+        let config = crate::config::Config {
+            port: 3000,
+            issuer: "http://127.0.0.1:3000".into(),
+            dev: true,
+            trusted_proxies: crate::proxy::TrustedProxies::default(),
+            setup_trust_gateway: false,
+            hsts_max_age: None,
+            auth_rate_limit: 30,
+            auth_rate_window_secs: 60,
+            interaction_ttl_secs: 600,
+            pending_interactions_max: 10_000,
+            session_idle_secs: 300, // 5 minutes
+        };
+        let state = Arc::new(
+            OidcRuntime::new(
+                config,
+                keys,
+                users,
+                ClientConfig {
+                    client_id: "keystone-demo".into(),
+                    client_secret: "ci-test-client-secret".into(),
+                    redirect_uri: "http://localhost:8080/callback".into(),
+                    post_logout_uri: "http://localhost:8080/".into(),
+                },
+                StateDb::in_memory().unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let mut session = state.create_session("usr_alice").unwrap();
+        let t0 = session.last_active_at;
+        let orig_exp = session.expires_at;
+
+        // 1. Activity within 60s does not write to DB (debounced).
+        assert!(!state.touch_session_at(&mut session, t0 + 30_000));
+        assert_eq!(session.last_active_at, t0);
+
+        // 2. Activity just inside the 5-min idle limit stays signed in and advances idle clock.
+        let t1 = t0 + 299_000;
+        let state::SessionLookup::Active(mut s) = state.lookup_session_at(&session.id, t1) else {
+            panic!("session should still be active inside idle limit");
+        };
+        assert!(state.touch_session_at(&mut s, t1));
+        assert_eq!(s.last_active_at, t1);
+        assert_eq!(s.expires_at, orig_exp, "touch never extends absolute cap");
+
+        // 3. Stays active 299s after the touch (past original t0 + 300s).
+        let t2 = t1 + 299_000;
+        assert!(matches!(
+            state.lookup_session_at(&session.id, t2),
+            state::SessionLookup::Active(_)
+        ));
+
+        // 4. Idle past the limit -> Expired and row deleted.
+        let t3 = t1 + 301_000;
+        assert!(matches!(
+            state.lookup_session_at(&session.id, t3),
+            state::SessionLookup::Expired
+        ));
+        assert!(matches!(
+            state.lookup_session_at(&session.id, t3),
+            state::SessionLookup::None
+        ));
+
+        // 5. Absolute 14-day cap applies even with recent activity right before expiry.
+        let mut s_abs = state.create_session("usr_alice").unwrap();
+        let near_cap = s_abs.expires_at - 10_000;
+        assert!(state.touch_session_at(&mut s_abs, near_cap));
+        assert_eq!(
+            s_abs.expires_at,
+            near_cap + 10_000,
+            "touch must not push expires_at past 14-day cap"
+        );
+        assert!(matches!(
+            state.lookup_session_at(&s_abs.id, s_abs.expires_at),
+            state::SessionLookup::Expired
+        ));
+        assert!(matches!(
+            state.lookup_session_at(&s_abs.id, s_abs.expires_at),
+            state::SessionLookup::None
+        ));
+    }
+
+    #[tokio::test]
+    async fn idle_expired_session_requires_relogin_clears_cookie_and_keeps_access_token() {
+        let state = test_state();
+        let mut b = Browser::new(&state);
+        let access_token = b.access_token_for_new_sign_in().await;
+
+        // Backdate the session's last_active_at past the 8h idle timeout.
+        let sid = b.jar.get("ks_session").unwrap().clone();
+        let mut sess = state.get_session(&sid).unwrap();
+        sess.last_active_at = sess.last_active_at.saturating_sub(9 * 3600 * 1000);
+        state.save_session_for_test(&sess);
+
+        // prompt=none returns login_required and clears ks_session cookie.
+        let res = b.get(&format!("{AUTH}&prompt=none")).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let loc = res.headers().get("location").unwrap().to_str().unwrap();
+        assert!(loc.contains("error=login_required"), "loc: {loc}");
+        let set_cookies: Vec<&str> = res
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            set_cookies
+                .iter()
+                .any(|c| c.starts_with("ks_session=;") && c.contains("Max-Age=0")),
+            "expected ks_session cleared, got {set_cookies:?}"
+        );
+
+        // Already-issued access token keeps its own expiry and still works at /me.
+        assert_eq!(b.userinfo_status(&access_token).await, StatusCode::OK);
+
+        // Normal /auth with an idle-expired session redirects to login and clears ks_session.
+        let mut b2 = Browser::new(&state);
+        let _ = b2.sign_in().await;
+        let sid2 = b2.jar.get("ks_session").unwrap().clone();
+        let mut sess2 = state.get_session(&sid2).unwrap();
+        sess2.last_active_at = sess2.last_active_at.saturating_sub(9 * 3600 * 1000);
+        state.save_session_for_test(&sess2);
+
+        let res2 = b2.get(AUTH).await;
+        assert_eq!(res2.status(), StatusCode::SEE_OTHER);
+        let loc2 = res2.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            loc2.starts_with("/interaction/"),
+            "expected login redirect, got {loc2}"
+        );
+        let set_cookies2: Vec<&str> = res2
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            set_cookies2
+                .iter()
+                .any(|c| c.starts_with("ks_session=;") && c.contains("Max-Age=0")),
+            "expected ks_session cleared on /auth, got {set_cookies2:?}"
+        );
     }
 }
