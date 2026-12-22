@@ -21,6 +21,10 @@
 
 use std::collections::HashMap;
 
+use openssl::hash::MessageDigest;
+use openssl::pkey::PKey;
+use openssl::sign::Signer;
+
 use crate::oidc::store::{StateDb, StoreResult, ThrottleRow};
 
 const MINUTE_MS: u64 = 60_000;
@@ -51,11 +55,32 @@ fn key_kind(key: &str) -> KeyKind {
     }
 }
 
+/// Prefix for HMAC-SHA256 hashed throttle keys stored in `login_throttle`.
+const HASH_PREFIX: &str = "h1:";
+
+/// Compute a keyed HMAC-SHA256 storage key for `raw_key` so raw IPs and
+/// usernames are never stored in plaintext at rest (#6).
+pub fn hash_key(secret: &[u8; 32], raw_key: &str) -> String {
+    let pkey = PKey::hmac(secret).expect("HMAC key");
+    let mut signer = Signer::new(MessageDigest::sha256(), &pkey).expect("HMAC-SHA256 signer");
+    signer.update(raw_key.as_bytes()).expect("HMAC update");
+    let mac = signer.sign_to_vec().expect("HMAC sign");
+    let mut out = String::with_capacity(HASH_PREFIX.len() + mac.len() * 2);
+    out.push_str(HASH_PREFIX);
+    for b in mac {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 pub struct Throttle {
     max_failures: u32,
     window_ms: u64,
     lockout_ms: u64,
     max_keys: usize,
+    /// Per-install HMAC secret for hashing throttle keys at rest (#6).
+    secret: [u8; 32],
     /// Attempts admitted by [`Throttle::begin`] and not yet finished. Counted
     /// against the limit so a concurrent burst cannot outrun the lockout while
     /// its password checks are still running.
@@ -72,15 +97,45 @@ impl Default for Throttle {
 }
 
 impl Throttle {
+    pub fn with_secret(secret: [u8; 32]) -> Self {
+        Self::new_with_secret(5, 15 * MINUTE_MS, 15 * MINUTE_MS, 10_000, secret)
+    }
+
     pub fn new(max_failures: u32, window_ms: u64, lockout_ms: u64, max_keys: usize) -> Self {
+        let mut secret = [0u8; 32];
+        crate::security::fill_random(&mut secret);
+        Self::new_with_secret(max_failures, window_ms, lockout_ms, max_keys, secret)
+    }
+
+    pub fn new_with_secret(
+        max_failures: u32,
+        window_ms: u64,
+        lockout_ms: u64,
+        max_keys: usize,
+        secret: [u8; 32],
+    ) -> Self {
         Self {
             max_failures,
             window_ms,
             lockout_ms,
             max_keys,
+            secret,
             in_flight: HashMap::new(),
             store_failed_until: None,
         }
+    }
+
+    pub fn storage_key(&self, raw_key: &str) -> String {
+        hash_key(&self.secret, raw_key)
+    }
+
+    fn storage_keys(&self, raw_keys: &[String]) -> Vec<String> {
+        raw_keys.iter().map(|k| self.storage_key(k)).collect()
+    }
+
+    /// Re-key any legacy plaintext rows in `login_throttle` to HMAC keys in place.
+    pub fn migrate_plaintext(&self, db: &StateDb) -> StoreResult<usize> {
+        db.throttle_migrate_plaintext(|raw| self.storage_key(raw))
     }
 
     /// Admit one attempt and reserve its slot, atomically. Refused while any
@@ -91,9 +146,10 @@ impl Throttle {
     /// that cannot write refuses the attempt (`Err(STORE_RETRY_SECS)`).
     pub fn begin(&mut self, db: &StateDb, keys: &[String], now: u64) -> Result<(), u64> {
         self.store_ok(now)?;
+        let hashed = self.storage_keys(keys);
         let (rows, live_locks) = match db.atomic(|db| {
             self.prune(db, now)?;
-            Ok((db.throttle_rows(keys)?, db.throttle_live_locks(now)?))
+            Ok((db.throttle_rows(&hashed)?, db.throttle_live_locks(now)?))
         }) {
             Ok(found) => found,
             Err(_) => return Err(self.store_failed(now)),
@@ -110,12 +166,12 @@ impl Throttle {
             let until = earliest_unlock.unwrap_or(now + 1000);
             return Err(until.saturating_sub(now).div_ceil(1000).max(1));
         }
-        let saturated = keys.iter().zip(&rows).any(|(k, row)| {
+        let saturated = keys.iter().zip(&hashed).zip(&rows).any(|((raw, hk), row)| {
             let failures = row
                 .filter(|r| now.saturating_sub(r.updated_at) <= self.window_ms)
                 .map_or(0, |r| r.failures);
-            let in_flight = self.in_flight.get(k).copied().unwrap_or(0);
-            match key_kind(k) {
+            let in_flight = self.in_flight.get(hk).copied().unwrap_or(0);
+            match key_kind(raw) {
                 KeyKind::HardLock => failures + in_flight >= self.max_failures,
                 KeyKind::Backoff => {
                     if failures >= self.max_failures {
@@ -131,8 +187,8 @@ impl Throttle {
         if saturated {
             return Err(1);
         }
-        for key in keys {
-            *self.in_flight.entry(key.clone()).or_insert(0) += 1;
+        for hk in hashed {
+            *self.in_flight.entry(hk).or_insert(0) += 1;
         }
         Ok(())
     }
@@ -141,11 +197,11 @@ impl Throttle {
     /// A store error is already logged; on a failure it leaves the next
     /// `begin` to fail closed.
     pub fn finish(&mut self, db: &StateDb, keys: &[String], now: u64, succeeded: bool) {
-        for key in keys {
-            if let Some(n) = self.in_flight.get_mut(key) {
+        for hk in self.storage_keys(keys) {
+            if let Some(n) = self.in_flight.get_mut(&hk) {
                 *n -= 1;
                 if *n == 0 {
-                    self.in_flight.remove(key);
+                    self.in_flight.remove(&hk);
                 }
             }
         }
@@ -160,7 +216,8 @@ impl Throttle {
     /// store counts as throttled.
     pub fn check(&self, db: &StateDb, keys: &[String], now: u64) -> Result<(), u64> {
         self.store_ok(now)?;
-        let rows = db.throttle_rows(keys).map_err(|_| STORE_RETRY_SECS)?;
+        let hashed = self.storage_keys(keys);
+        let rows = db.throttle_rows(&hashed).map_err(|_| STORE_RETRY_SECS)?;
         locked(&rows, now)
     }
 
@@ -175,9 +232,10 @@ impl Throttle {
     }
 
     fn save_failure(&self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+        let hashed = self.storage_keys(keys);
         db.atomic(|db| {
-            let rows = db.throttle_rows(keys)?;
-            for (key, row) in keys.iter().zip(rows) {
+            let rows = db.throttle_rows(&hashed)?;
+            for ((key, hk), row) in keys.iter().zip(&hashed).zip(rows) {
                 let mut entry = row.unwrap_or(ThrottleRow {
                     failures: 0,
                     updated_at: now,
@@ -217,7 +275,7 @@ impl Throttle {
                         continue;
                     }
                 }
-                db.throttle_put(key, entry)?;
+                db.throttle_put(hk, entry)?;
             }
             self.prune(db, now).map(drop)
         })
@@ -225,9 +283,11 @@ impl Throttle {
 
     /// Clears the tally after a successful login. Locks are not cleared.
     pub fn reset(&self, db: &StateDb, keys: &[String], now: u64) -> StoreResult<()> {
+        let hashed = self.storage_keys(keys);
         db.atomic(|db| {
-            keys.iter()
-                .try_for_each(|key| db.throttle_clear_unlocked(key, now))
+            hashed
+                .iter()
+                .try_for_each(|hk| db.throttle_clear_unlocked(hk, now))
         })
     }
 
@@ -468,12 +528,15 @@ mod tests {
         assert_eq!(db.throttle_len(), 10);
         // The newest survive overflow eviction.
         assert_eq!(
-            db.throttle_rows(&["user:49".into()]).unwrap()[0]
+            db.throttle_rows(&[t.storage_key("user:49")]).unwrap()[0]
                 .unwrap()
                 .failures,
             1
         );
-        assert_eq!(db.throttle_rows(&["user:0".into()]).unwrap()[0], None);
+        assert_eq!(
+            db.throttle_rows(&[t.storage_key("user:0")]).unwrap()[0],
+            None
+        );
         // Idle past the window and not locked: gone on the next prune.
         assert_eq!(t.prune(&db, T0 + 16 * MINUTE).unwrap(), 10);
         assert_eq!(db.throttle_len(), 0);
@@ -514,7 +577,7 @@ mod tests {
             before,
             "lock and Retry-After unchanged"
         );
-        let mut t2 = Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 10);
+        let mut t2 = Throttle::new_with_secret(5, 15 * MINUTE, 15 * MINUTE, 10, t.secret);
         assert_eq!(t2.begin(&db, &victim, at), before);
     }
 
@@ -559,9 +622,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keystone.db");
         let victim = login_keys("10.0.0.1", "alice");
+        let secret = [0x42u8; 32];
         {
             let (mut t, db) = (
-                Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 4),
+                Throttle::new_with_secret(5, 15 * MINUTE, 15 * MINUTE, 4, secret),
                 StateDb::open(&path).unwrap(),
             );
             for _ in 0..5 {
@@ -582,7 +646,7 @@ mod tests {
         }
         // A fresh process: new Throttle, reopened file, ceiling code active.
         let (mut t, db) = (
-            Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 4),
+            Throttle::new_with_secret(5, 15 * MINUTE, 15 * MINUTE, 4, secret),
             StateDb::open(&path).unwrap(),
         );
         let at = T0 + 1000;
@@ -605,8 +669,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keystone.db");
         let ann = login_keys("10.0.0.2", "ann");
+        let secret = [0x55u8; 32];
         {
-            let (mut t, db) = (Throttle::default(), StateDb::open(&path).unwrap());
+            let (mut t, db) = (Throttle::with_secret(secret), StateDb::open(&path).unwrap());
             for _ in 0..5 {
                 t.begin(&db, &keys(), T0).unwrap();
                 t.finish(&db, &keys(), T0, false);
@@ -616,8 +681,8 @@ mod tests {
             }
             assert_eq!(t.check(&db, &keys(), T0), Err(15 * 60));
         }
-        // A fresh process: new Throttle, reopened file.
-        let (mut t, db) = (Throttle::default(), StateDb::open(&path).unwrap());
+        // A fresh process: new Throttle with the same per-install secret, reopened file.
+        let (mut t, db) = (Throttle::with_secret(secret), StateDb::open(&path).unwrap());
         assert_eq!(t.check(&db, &keys(), T0 + 1000), Err(15 * 60 - 1));
         assert_eq!(t.begin(&db, &keys(), T0 + 1000), Err(15 * 60 - 1));
         // Ann's three misses still count: two more admitted, then saturated.
@@ -660,5 +725,63 @@ mod tests {
         assert_eq!(k[1], format!("ip_user:unknown|{}", "a".repeat(64)));
         assert_eq!(k[2], format!("user:{}", "a".repeat(64)));
         assert_eq!(login_keys("1.2.3.4", "").len(), 1);
+    }
+
+    #[test]
+    fn stored_keys_are_hmac_hashed_and_never_contain_plaintext_ip_or_username() {
+        let (mut t, db) = (Throttle::with_secret([0x11u8; 32]), db());
+        let ks = login_keys("198.51.100.42", "AliceAdmin");
+        for _ in 0..5 {
+            t.record_failure(&db, &ks, T0).unwrap();
+        }
+        let stored = db.throttle_all_keys();
+        assert_eq!(stored.len(), 3);
+        for key in &stored {
+            assert!(key.starts_with("h1:"), "expected hashed key, got {key}");
+            assert_eq!(key.len(), 3 + 64);
+            assert!(!key.contains("198.51.100.42"));
+            assert!(!key.to_lowercase().contains("alice"));
+        }
+        let t_same = Throttle::with_secret([0x11u8; 32]);
+        assert_eq!(t_same.check(&db, &ks, T0), Err(15 * 60));
+        assert_ne!(
+            hash_key(&[0x11u8; 32], "ip:198.51.100.42"),
+            hash_key(&[0x22u8; 32], "ip:198.51.100.42")
+        );
+    }
+
+    #[test]
+    fn plaintext_rows_migrate_in_place_without_lifting_live_locks() {
+        let db = db();
+        db.throttle_put(
+            "ip:203.0.113.7",
+            ThrottleRow {
+                failures: 0,
+                updated_at: T0,
+                locked_until: Some(T0 + 15 * MINUTE),
+            },
+        )
+        .unwrap();
+        db.throttle_put(
+            "ip_user:203.0.113.7|alice",
+            ThrottleRow {
+                failures: 0,
+                updated_at: T0,
+                locked_until: Some(T0 + 15 * MINUTE),
+            },
+        )
+        .unwrap();
+        let t = Throttle::with_secret([0x77u8; 32]);
+        assert_eq!(t.migrate_plaintext(&db).unwrap(), 2);
+        for key in db.throttle_all_keys() {
+            assert!(key.starts_with("h1:"), "unmigrated key: {key}");
+            assert!(!key.contains("203.0.113.7"));
+            assert!(!key.contains("alice"));
+        }
+        assert_eq!(
+            t.check(&db, &login_keys("203.0.113.7", "alice"), T0),
+            Err(15 * 60)
+        );
+        assert_eq!(t.migrate_plaintext(&db).unwrap(), 0);
     }
 }

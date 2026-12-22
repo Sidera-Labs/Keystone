@@ -182,13 +182,19 @@ if not has_table:
     sys.exit("FAIL: keystone.db has no login_throttle table: IDP_BIN keeps the "
              "throttle in memory (stale or wrong build?)")
 now = int(time.time() * 1000)
-row = conn.execute(
-    "SELECT key, locked_until FROM login_throttle WHERE key = ? AND locked_until > ?",
-    (f"ip_user:127.0.0.1|{user}", now),
-).fetchone()
-if not row:
-    sys.exit(f"FAIL: no live lock for ip_user:127.0.0.1|{user} in keystone.db before the restart")
-print(f"lock is on disk: {row[0]} locked for {(row[1] - now) // 1000}s more")
+import re
+rows = conn.execute("SELECT key, locked_until FROM login_throttle").fetchall()
+if not rows:
+    sys.exit("FAIL: login_throttle is empty before the restart")
+for k, _ in rows:
+    if not re.fullmatch(r"h1:[0-9a-f]{64}", k):
+        sys.exit(f"FAIL: login_throttle key is not hashed: {k!r}")
+    if user in k.lower() or "127.0.0.1" in k:
+        sys.exit(f"FAIL: plaintext ip/username leaked into login_throttle key: {k!r}")
+live = [r for r in rows if r[1] and r[1] > now]
+if not live:
+    sys.exit("FAIL: no live lock in keystone.db before the restart")
+print(f"hashed lock is on disk ({len(live)} live row(s), max {(max(r[1] for r in live) - now) // 1000}s more)")
 PY
 
 echo "== Restart IdP"

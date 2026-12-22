@@ -393,6 +393,114 @@ impl StateDb {
         self.throttle_count().unwrap_or(0)
     }
 
+    /// Migrate any legacy plaintext `login_throttle` rows (keys not starting
+    /// with `h1:`) to keyed-hash keys in place, merging conservatively so no
+    /// live lock is ever weakened or bypassed (#6).
+    pub fn throttle_migrate_plaintext(
+        &self,
+        hash_fn: impl Fn(&str) -> String,
+    ) -> StoreResult<usize> {
+        self.atomic(|db| {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT key, failures, updated_at, locked_until, seq
+                     FROM login_throttle
+                     WHERE key NOT LIKE 'h1:%'",
+                )
+                .map_err(throttle_failed)?;
+            let legacy: Vec<(String, ThrottleRow, i64)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        ThrottleRow {
+                            failures: r.get::<_, i64>(1)?.clamp(0, i64::from(u32::MAX)) as u32,
+                            updated_at: r.get::<_, i64>(2)?.max(0) as u64,
+                            locked_until: r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                        },
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(throttle_failed)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(throttle_failed)?;
+            drop(stmt);
+
+            let count = legacy.len();
+            for (raw_key, row, seq) in legacy {
+                let hashed = hash_fn(&raw_key);
+                let existing = db
+                    .conn
+                    .query_row(
+                        "SELECT failures, updated_at, locked_until, seq
+                         FROM login_throttle WHERE key = ?1",
+                        params![&hashed],
+                        |r| {
+                            Ok((
+                                ThrottleRow {
+                                    failures: r
+                                        .get::<_, i64>(0)?
+                                        .clamp(0, i64::from(u32::MAX))
+                                        as u32,
+                                    updated_at: r.get::<_, i64>(1)?.max(0) as u64,
+                                    locked_until: r
+                                        .get::<_, Option<i64>>(2)?
+                                        .map(|v| v.max(0) as u64),
+                                },
+                                r.get::<_, i64>(3)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(throttle_failed)?;
+                let (merged, merged_seq) = match existing {
+                    Some((ex, ex_seq)) => (
+                        ThrottleRow {
+                            failures: ex.failures.max(row.failures),
+                            updated_at: ex.updated_at.max(row.updated_at),
+                            locked_until: match (ex.locked_until, row.locked_until) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            },
+                        },
+                        ex_seq.max(seq),
+                    ),
+                    None => (row, seq),
+                };
+                db.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO login_throttle (key, failures, updated_at, locked_until, seq)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            &hashed,
+                            i64::from(merged.failures),
+                            merged.updated_at as i64,
+                            merged.locked_until.map(|v| v as i64),
+                            merged_seq,
+                        ],
+                    )
+                    .map_err(throttle_failed)?;
+                db.conn
+                    .execute("DELETE FROM login_throttle WHERE key = ?1", params![&raw_key])
+                    .map_err(throttle_failed)?;
+            }
+            Ok(count)
+        })
+    }
+
+    /// All keys currently stored in `login_throttle` (tests and diagnostics).
+    #[cfg(test)]
+    pub fn throttle_all_keys(&self) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT key FROM login_throttle") else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
     /// Delete expired pending sign-in rows only.
     pub fn prune_expired_interactions(&self, now: u64) -> StoreResult<usize> {
         self.conn

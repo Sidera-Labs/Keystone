@@ -72,8 +72,10 @@ impl JwksDocument {
 pub struct KeyMaterial {
     pub jwks: JwksDocument,
     pub cookie_keys: Vec<String>,
+    pub throttle_key: [u8; 32],
     pub jwks_path: PathBuf,
     pub cookie_keys_path: PathBuf,
+    pub throttle_key_path: PathBuf,
 }
 
 impl std::fmt::Debug for KeyMaterial {
@@ -81,6 +83,7 @@ impl std::fmt::Debug for KeyMaterial {
         f.debug_struct("KeyMaterial")
             .field("jwks_path", &self.jwks_path)
             .field("cookie_keys_path", &self.cookie_keys_path)
+            .field("throttle_key_path", &self.throttle_key_path)
             .field("signing_kid", &self.jwks.signing_kid())
             .field("cookie_key_count", &self.cookie_keys.len())
             .finish_non_exhaustive()
@@ -99,13 +102,17 @@ pub fn load_key_material(data_dir: &Path) -> Result<KeyMaterial, KeysError> {
     fs::create_dir_all(data_dir)?;
     let jwks_path = data_dir.join("jwks.json");
     let cookie_keys_path = data_dir.join("cookie-keys.txt");
+    let throttle_key_path = data_dir.join("throttle-key.txt");
     let jwks = load_or_create_signing_jwks(&jwks_path)?;
     let cookie_keys = load_or_create_cookie_keys(&cookie_keys_path)?;
+    let throttle_key = load_or_create_throttle_key(&throttle_key_path)?;
     Ok(KeyMaterial {
         jwks,
         cookie_keys,
+        throttle_key,
         jwks_path,
         cookie_keys_path,
+        throttle_key_path,
     })
 }
 
@@ -173,6 +180,37 @@ pub fn load_or_create_cookie_keys(file_path: &Path) -> Result<Vec<String>, KeysE
     }
     write_private_file(file_path, &format!("{}\n", keys.join(",")))?;
     Ok(keys)
+}
+
+/// Load-or-create the 32-byte per-install HMAC secret for login-throttle keys
+/// (`throttle-key.txt`, mode 0600). Kept off Config/State logs (#6).
+pub fn load_or_create_throttle_key(file_path: &Path) -> Result<[u8; 32], KeysError> {
+    if let Ok(raw) = fs::read_to_string(file_path) {
+        if let Some(decoded) = hex_decode_32(raw.trim()) {
+            return Ok(decoded);
+        }
+    }
+
+    let mut bytes = [0u8; 32];
+    crate::security::fill_random(&mut bytes);
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_private_file(file_path, &format!("{}\n", hex_encode(&bytes)))?;
+    Ok(bytes)
+}
+
+fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
 }
 
 /// Public JWKS document (strips private RSA fields) for `GET /jwks`.
@@ -288,6 +326,18 @@ mod tests {
             "private JWK must not appear in Debug"
         );
         assert!(!debug.contains(&keys.cookie_keys[0]));
+        assert!(!debug.contains(&hex_encode(&keys.throttle_key)));
         assert!(debug.contains("keystone-v1"));
+    }
+
+    #[test]
+    fn throttle_key_persists_and_mode_600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("throttle-key.txt");
+        let first = load_or_create_throttle_key(&path).unwrap();
+        let second = load_or_create_throttle_key(&path).unwrap();
+        assert_eq!(first, second);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
