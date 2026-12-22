@@ -3850,4 +3850,384 @@ mod parity_tests {
             "expected 429 Too Many Requests after 5 wrong TOTP codes"
         );
     }
+
+    fn cbor_test_uint(out: &mut Vec<u8>, major: u8, n: u64) {
+        let m = major << 5;
+        if n < 24 {
+            out.push(m | (n as u8));
+        } else if n < 256 {
+            out.push(m | 24);
+            out.push(n as u8);
+        } else {
+            out.push(m | 25);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+    }
+
+    fn cbor_test_bstr(out: &mut Vec<u8>, b: &[u8]) {
+        cbor_test_uint(out, 2, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+
+    fn cbor_test_tstr(out: &mut Vec<u8>, s: &str) {
+        cbor_test_uint(out, 3, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn cbor_test_neg(out: &mut Vec<u8>, neg: i64) {
+        cbor_test_uint(out, 1, (-1 - neg) as u64);
+    }
+
+    fn build_es256_attestation(
+        rp_id: &str,
+        cred_id: &[u8],
+        sign_count: u32,
+    ) -> (openssl::pkey::PKey<openssl::pkey::Private>, String) {
+        use openssl::bn::{BigNum, BigNumContext};
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::{hash, MessageDigest};
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = EcKey::generate(&group).unwrap();
+        let mut ctx = BigNumContext::new().unwrap();
+        let mut x = BigNum::new().unwrap();
+        let mut y = BigNum::new().unwrap();
+        ec.public_key()
+            .affine_coordinates(&group, &mut x, &mut y, &mut ctx)
+            .unwrap();
+        let x_bytes = x.to_vec_padded(32).unwrap();
+        let y_bytes = y.to_vec_padded(32).unwrap();
+
+        let mut cose = Vec::new();
+        cbor_test_uint(&mut cose, 5, 5);
+        cbor_test_uint(&mut cose, 0, 1);
+        cbor_test_uint(&mut cose, 0, 2);
+        cbor_test_uint(&mut cose, 0, 3);
+        cbor_test_neg(&mut cose, -7);
+        cbor_test_neg(&mut cose, -1);
+        cbor_test_uint(&mut cose, 0, 1);
+        cbor_test_neg(&mut cose, -2);
+        cbor_test_bstr(&mut cose, &x_bytes);
+        cbor_test_neg(&mut cose, -3);
+        cbor_test_bstr(&mut cose, &y_bytes);
+
+        let rp_hash = hash(MessageDigest::sha256(), rp_id.as_bytes()).unwrap();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(0x41); // UP | AT
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+        auth_data.extend_from_slice(&[0u8; 16]);
+        auth_data.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(cred_id);
+        auth_data.extend_from_slice(&cose);
+
+        let mut att = Vec::new();
+        cbor_test_uint(&mut att, 5, 3);
+        cbor_test_tstr(&mut att, "fmt");
+        cbor_test_tstr(&mut att, "none");
+        cbor_test_tstr(&mut att, "authData");
+        cbor_test_bstr(&mut att, &auth_data);
+        cbor_test_tstr(&mut att, "attStmt");
+        cbor_test_uint(&mut att, 5, 0);
+
+        (
+            PKey::from_ec_key(ec).unwrap(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&att),
+        )
+    }
+
+    fn build_es256_assertion(
+        priv_key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        rp_id: &str,
+        origin: &str,
+        challenge: &str,
+        sign_count: u32,
+    ) -> (String, String, String) {
+        use openssl::hash::{hash, MessageDigest};
+        use openssl::sign::Signer;
+
+        let cd = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge,
+            "origin": origin,
+        })
+        .to_string();
+        let cd_hash = hash(MessageDigest::sha256(), cd.as_bytes()).unwrap();
+        let rp_hash = hash(MessageDigest::sha256(), rp_id.as_bytes()).unwrap();
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&rp_hash);
+        auth_data.push(0x01); // UP
+        auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+        let mut signer = Signer::new(MessageDigest::sha256(), priv_key).unwrap();
+        signer.update(&auth_data).unwrap();
+        signer.update(&cd_hash).unwrap();
+        let sig = signer.sign_to_vec().unwrap();
+
+        (
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cd.as_bytes()),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&auth_data),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sig),
+        )
+    }
+
+    #[tokio::test]
+    async fn webauthn_register_authenticate_amr_replay_mismatch_and_backup_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(
+            dir.path(),
+            StateDb::open(&dir.path().join("keystone.db")).unwrap(),
+        );
+        let rp = state.relying_party().unwrap();
+        assert_eq!(rp.id, "127.0.0.1");
+        assert_eq!(rp.origin, "http://127.0.0.1:3000");
+
+        // 1. Sign in to /account/mfa
+        let mut browser = Browser::new(&state);
+        let res = browser.get("/account/login").await;
+        let csrf = csrf_from(&body_text(res).await);
+        let res = browser
+            .post_form(
+                "/account/login",
+                &format!("csrf_token={csrf}&username=alice&password={PASSWORD}"),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+
+        let res = browser.get("/account/mfa").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let acct_body = body_text(res).await;
+        assert!(acct_body.contains("Add security key or passkey"));
+        let csrf = csrf_from(&acct_body);
+
+        // 2. Request registration options
+        let res = browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri("/account/mfa/webauthn/register/options")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &csrf),
+                Body::from(serde_json::json!({ "csrf_token": csrf }).to_string()),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let opts = body_json(res).await;
+        let ch_id = opts["challenge_id"].as_str().unwrap().to_string();
+        let challenge = opts["challenge"].as_str().unwrap().to_string();
+        assert_eq!(opts["rp"]["id"], rp.id);
+
+        // 3. Complete registration ceremony
+        let cred_id_raw = b"test-yubikey-cred-1";
+        let cred_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cred_id_raw);
+        let (priv_key, att_b64) = build_es256_attestation(&rp.id, cred_id_raw, 1);
+        let reg_cd = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "type": "webauthn.create",
+                "challenge": challenge,
+                "origin": rp.origin,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let res = browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri("/account/mfa/webauthn/register/verify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &csrf),
+                Body::from(
+                    serde_json::json!({
+                        "csrf_token": csrf,
+                        "challenge_id": ch_id,
+                        "label": "YubiKey 5",
+                        "client_data_json": reg_cd,
+                        "attestation_object": att_b64,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(state.user_has_webauthn("usr_alice").unwrap());
+
+        // Replaying the consumed registration challenge fails!
+        let res = browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri("/account/mfa/webauthn/register/verify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &csrf),
+                Body::from(
+                    serde_json::json!({
+                        "csrf_token": csrf,
+                        "challenge_id": ch_id,
+                        "label": "Replay",
+                        "client_data_json": reg_cd,
+                        "attestation_object": att_b64,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 4. OIDC login shows WebAuthn-first primary button above TOTP/recovery form
+        let mut oidc_browser = Browser::new(&state);
+        let uid = oidc_browser.start(AUTH).await;
+        let csrf_login = oidc_browser.login_page(&uid).await;
+        let res = oidc_browser
+            .submit(&uid, &csrf_login, "alice", PASSWORD)
+            .await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let mfa_loc = location(&res);
+        let res = oidc_browser.get(&mfa_loc).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mfa_html = body_text(res).await;
+        let wa_btn_pos = mfa_html
+            .find("Use security key or passkey")
+            .expect("WebAuthn primary button");
+        let code_input_pos = mfa_html
+            .find(r#"autocomplete="one-time-code""#)
+            .expect("TOTP fallback input");
+        assert!(
+            wa_btn_pos < code_input_pos,
+            "WebAuthn button must appear above the TOTP fallback form"
+        );
+        let mfa_csrf = csrf_from(&mfa_html);
+
+        // 5. Request WebAuthn authentication options
+        let res = oidc_browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("{mfa_loc}/webauthn/options"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &mfa_csrf),
+                Body::from(serde_json::json!({ "csrf_token": mfa_csrf }).to_string()),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let auth_opts = body_json(res).await;
+        let auth_ch_id = auth_opts["challenge_id"].as_str().unwrap().to_string();
+        let auth_challenge = auth_opts["challenge"].as_str().unwrap().to_string();
+
+        // Origin mismatch rejected
+        let (bad_cd, bad_ad, bad_sig) = build_es256_assertion(
+            &priv_key,
+            &rp.id,
+            "https://evil.example.com",
+            &auth_challenge,
+            2,
+        );
+        let res = oidc_browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("{mfa_loc}/webauthn/verify"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &mfa_csrf),
+                Body::from(
+                    serde_json::json!({
+                        "csrf_token": mfa_csrf,
+                        "challenge_id": auth_ch_id,
+                        "credential_id": cred_id_b64,
+                        "client_data_json": bad_cd,
+                        "authenticator_data": bad_ad,
+                        "signature": bad_sig,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Fresh options + valid assertion (sign_count = 2) succeeds -> amr: ["pwd", "hwk", "mfa"]
+        let res = oidc_browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("{mfa_loc}/webauthn/options"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &mfa_csrf),
+                Body::from(serde_json::json!({ "csrf_token": mfa_csrf }).to_string()),
+            )
+            .await;
+        let auth_opts2 = body_json(res).await;
+        let auth_ch_id2 = auth_opts2["challenge_id"].as_str().unwrap().to_string();
+        let auth_challenge2 = auth_opts2["challenge"].as_str().unwrap().to_string();
+        let (cd, ad, sig) =
+            build_es256_assertion(&priv_key, &rp.id, &rp.origin, &auth_challenge2, 2);
+        let res = oidc_browser
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("{mfa_loc}/webauthn/verify"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-token", &mfa_csrf),
+                Body::from(
+                    serde_json::json!({
+                        "csrf_token": mfa_csrf,
+                        "challenge_id": auth_ch_id2,
+                        "credential_id": cred_id_b64,
+                        "client_data_json": cd,
+                        "authenticator_data": ad,
+                        "signature": sig,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let verify_json = body_json(res).await;
+        let cb = verify_json["redirect"].as_str().unwrap();
+        assert!(cb.starts_with("http://localhost:8080/callback?code="));
+        let auth_code = extract_between(cb, "code=", "&").unwrap();
+
+        let app = crate::http::app(state.clone());
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode("keystone-demo:ci-test-client-secret");
+        let tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=authorization_code&code={auth_code}&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok_res.status(), StatusCode::OK);
+        let tok_json = body_json(tok_res).await;
+        let id_claims = decode_jwt_payload(tok_json["id_token"].as_str().unwrap());
+        assert_eq!(id_claims["amr"], serde_json::json!(["pwd", "hwk", "mfa"]));
+        assert_eq!(id_claims["acr"], serde_json::json!("urn:keystone:acr:mfa"));
+
+        // 6. Backup & restore preserves WebAuthn credentials and sign_count = 2
+        let backup_dir = dir.path().join("webauthn-backup");
+        crate::backup_cli::backup_data_dir(dir.path(), &dir.path().join("users.json"), &backup_dir)
+            .unwrap();
+        let dir_restored = tempfile::tempdir().unwrap();
+        crate::backup_cli::restore_data_dir(
+            &backup_dir,
+            dir_restored.path(),
+            &dir_restored.path().join("users.json"),
+            false,
+        )
+        .unwrap();
+        let restored_db = StateDb::open(&dir_restored.path().join("keystone.db")).unwrap();
+        let restored_creds = restored_db.webauthn_list_for_account("usr_alice").unwrap();
+        assert_eq!(restored_creds.len(), 1);
+        assert_eq!(restored_creds[0].label, "YubiKey 5");
+        assert_eq!(restored_creds[0].sign_count, 2);
+    }
 }

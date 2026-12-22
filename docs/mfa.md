@@ -1,6 +1,6 @@
 # Multi-Factor Authentication (MFA)
 
-Keystone supports per-user TOTP (RFC 6238) two-step verification with single-use hashed recovery codes.
+Keystone supports per-user **TOTP (RFC 6238)**, **single-use hashed recovery codes**, and **WebAuthn / Passkeys** (ES256 / RS256) for two-step verification.
 
 ## How It Works
 
@@ -26,8 +26,16 @@ When a user signs in with MFA, Keystone includes standard OIDC authentication cl
 
 - Password only: `amr: ["pwd"]`
 - Password + TOTP: `amr: ["pwd", "otp", "mfa"]`, `acr: "urn:keystone:acr:mfa"`
+- Password + WebAuthn / Passkey: `amr: ["pwd", "hwk", "mfa"]`, `acr: "urn:keystone:acr:mfa"`
 - Password + recovery code: `amr: ["pwd", "mfa"]`, `acr: "urn:keystone:acr:mfa"`
 
 ## Backup and Restore
 
 `keystone-idp backup` and `keystone-idp restore` automatically include `DATA_DIR/mfa-key.txt` (mode `0600`) alongside `keystone.db`, so enrolled TOTP secrets and recovery codes continue to work after a restore.
+
+## WebAuthn / Passkeys
+
+- **Exact RP ID & Origin:** Derived strictly from `KEYSTONE_ISSUER` (never from request `Host` headers). Both `clientDataJSON.origin` and `authenticatorData.rpIdHash` are verified on every registration and authentication ceremony.
+- **Single-use challenges & replay protection:** Ceremony challenges expire after 5 minutes and are consumed atomically on verification. Authenticator `signCount` is enforced monotonically (WebAuthn §7.2 step 21) to detect cloned or replayed authenticators.
+- **Progressive enhancement:** When a user has registered a security key or passkey, the login challenge renders **"Use security key or passkey"** as the primary button above the TOTP/recovery code form. If JavaScript or WebAuthn is unavailable, TOTP and recovery codes remain directly usable below without JS. Client JS is served as an external static asset (`/assets/mfa.js`) under strict `script-src 'self'` CSP.
+- **Backup & Restore:** Persisted credentials live in SQLite (`mfa_webauthn`, schema v3) and are automatically included in `keystone-idp backup` / `restore`.

@@ -17,6 +17,7 @@ pub mod throttle;
 pub mod user_cli;
 pub mod users;
 pub mod views;
+pub mod webauthn;
 
 pub use config::Config;
 pub use http::app;

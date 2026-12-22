@@ -150,6 +150,7 @@ pub struct CsrfOnlyForm {
 fn challenge_response(
     state: &AppState,
     uid: &str,
+    has_webauthn: bool,
     status: StatusCode,
     mode_recovery: bool,
     error: Option<&str>,
@@ -162,6 +163,9 @@ fn challenge_response(
     } else {
         format!("/interaction/{enc_uid}/mfa?mode=recovery")
     };
+    let opt_url = format!("/interaction/{enc_uid}/mfa/webauthn/options");
+    let ver_url = format!("/interaction/{enc_uid}/mfa/webauthn/verify");
+    let wa_urls = has_webauthn.then_some((opt_url.as_str(), ver_url.as_str()));
     with_csrf_at(state, "/interaction", status, |csrf| {
         mfa_challenge_page(
             &action,
@@ -169,6 +173,7 @@ fn challenge_response(
             &switch_href,
             csrf,
             mode_recovery,
+            wa_urls,
             error,
         )
     })
@@ -188,8 +193,17 @@ pub async fn get_interaction_mfa(
     {
         return mfa_error(StatusCode::BAD_REQUEST, EXPIRED);
     }
+    let account_id = interaction.pending_account_id.as_deref().unwrap_or("");
+    let has_webauthn = state.user_has_webauthn(account_id).unwrap_or(false);
     let mode_recovery = query.mode.as_deref() == Some("recovery");
-    challenge_response(&state, &uid, StatusCode::OK, mode_recovery, None)
+    challenge_response(
+        &state,
+        &uid,
+        has_webauthn,
+        StatusCode::OK,
+        mode_recovery,
+        None,
+    )
 }
 
 pub async fn post_interaction_mfa(
@@ -205,11 +219,15 @@ pub async fn post_interaction_mfa(
         Ok(None) => return mfa_error(StatusCode::BAD_REQUEST, EXPIRED),
         Err(_) => return mfa_error(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED),
     };
+    let has_webauthn = interaction
+        .pending_account_id
+        .as_deref()
+        .is_some_and(|aid| state.user_has_webauthn(aid).unwrap_or(false));
     let retry = |status: StatusCode, msg: &str| {
         if state.put_interaction(interaction.clone()).is_err() {
             return mfa_error(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
         }
-        challenge_response(&state, &uid, status, mode_recovery, Some(msg))
+        challenge_response(&state, &uid, has_webauthn, status, mode_recovery, Some(msg))
     };
 
     let Some(account_id) = interaction.pending_account_id.clone() else {
@@ -503,6 +521,7 @@ pub struct AccountMfaQuery {
 fn account_challenge_response(
     state: &AppState,
     id: &str,
+    has_webauthn: bool,
     status: StatusCode,
     mode_recovery: bool,
     error: Option<&str>,
@@ -514,6 +533,9 @@ fn account_challenge_response(
     } else {
         format!("/account/login/mfa?id={enc_id}&mode=recovery")
     };
+    let opt_url = format!("/account/login/mfa/webauthn/options?id={enc_id}");
+    let ver_url = format!("/account/login/mfa/webauthn/verify?id={enc_id}");
+    let wa_urls = has_webauthn.then_some((opt_url.as_str(), ver_url.as_str()));
     with_csrf_at(state, "/account", status, |csrf| {
         mfa_challenge_page(
             &action,
@@ -521,6 +543,7 @@ fn account_challenge_response(
             &switch_href,
             csrf,
             mode_recovery,
+            wa_urls,
             error,
         )
     })
@@ -537,8 +560,18 @@ pub async fn get_account_login_mfa(
     if !tokens_match(&read_cookie(&headers, ACCOUNT_MFA_COOKIE), &pending.binding) {
         return mfa_error(StatusCode::BAD_REQUEST, EXPIRED);
     }
+    let has_webauthn = state
+        .user_has_webauthn(&pending.account_id)
+        .unwrap_or(false);
     let mode_recovery = query.mode.as_deref() == Some("recovery");
-    account_challenge_response(&state, &query.id, StatusCode::OK, mode_recovery, None)
+    account_challenge_response(
+        &state,
+        &query.id,
+        has_webauthn,
+        StatusCode::OK,
+        mode_recovery,
+        None,
+    )
 }
 
 pub async fn post_account_login_mfa(
@@ -554,11 +587,21 @@ pub async fn post_account_login_mfa(
         Ok(None) => return mfa_error(StatusCode::BAD_REQUEST, EXPIRED),
         Err(_) => return mfa_error(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED),
     };
+    let has_webauthn = state
+        .user_has_webauthn(&pending.account_id)
+        .unwrap_or(false);
     let retry = |status: StatusCode, msg: &str| {
         if state.put_account_mfa(pending.clone()).is_err() {
             return mfa_error(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED);
         }
-        account_challenge_response(&state, &query.id, status, mode_recovery, Some(msg))
+        account_challenge_response(
+            &state,
+            &query.id,
+            has_webauthn,
+            status,
+            mode_recovery,
+            Some(msg),
+        )
     };
     if !tokens_match(&read_cookie(&headers, ACCOUNT_MFA_COOKIE), &pending.binding) {
         let _ = state.put_account_mfa(pending);
@@ -691,13 +734,16 @@ pub async fn get_account_mfa(State(state): State<AppState>, headers: HeaderMap) 
         .user_claims(&session.account_id)
         .map(|c| c.preferred_username)
         .unwrap_or_else(|| session.account_id.clone());
-    let enabled = match state.user_has_mfa(&session.account_id) {
+    let enabled = match state.user_has_totp(&session.account_id) {
         Ok(v) => v,
         Err(_) => return mfa_error(StatusCode::INTERNAL_SERVER_ERROR, STORE_FAILED),
     };
     let count = state.recovery_code_count(&session.account_id).unwrap_or(0);
+    let webauthn_creds = state
+        .webauthn_credentials(&session.account_id)
+        .unwrap_or_default();
     with_csrf_at(&state, "/account", StatusCode::OK, |csrf| {
-        mfa_account_page(&username, enabled, count, csrf, None)
+        mfa_account_page(&username, enabled, count, &webauthn_creds, csrf, None)
     })
 }
 
@@ -1106,4 +1152,652 @@ pub async fn post_recovery_regenerate(
         percent_encode(&view.id)
     ))
     .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// 4. WebAuthn / Passkey Registration & Authentication Ceremonies (#2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WebAuthnOptionsReq {
+    pub csrf_token: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WebAuthnRegisterVerifyReq {
+    pub csrf_token: String,
+    pub challenge_id: String,
+    pub label: String,
+    pub client_data_json: String,
+    pub attestation_object: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WebAuthnAuthVerifyReq {
+    pub csrf_token: String,
+    pub challenge_id: String,
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WebAuthnDeleteForm {
+    pub csrf_token: String,
+    pub credential_id: String,
+}
+
+fn json_no_store(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut res = (status, axum::Json(body)).into_response();
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn csrf_from_header_or_body<'a>(headers: &'a HeaderMap, body_token: &'a str) -> &'a str {
+    headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(body_token)
+}
+
+pub async fn post_webauthn_register_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<WebAuthnOptionsReq>,
+) -> Response {
+    let session = match require_account_session(&state, &headers) {
+        Ok(s) => s,
+        Err(_) => {
+            return json_no_store(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "sign in required" }),
+            )
+        }
+    };
+    let csrf = csrf_from_header_or_body(&headers, &req.csrf_token);
+    if !csrf_token_matches(&read_csrf_cookie(&headers), csrf) {
+        return json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "CSRF token invalid or expired" }),
+        );
+    }
+    let Ok(rp) = state.relying_party() else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "invalid issuer configuration" }),
+        );
+    };
+    let Ok(ch) = state.webauthn_create_challenge(&session.account_id, &session.id, "register")
+    else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": STORE_FAILED }),
+        );
+    };
+    let claims = state.user_claims(&session.account_id);
+    let username = claims
+        .as_ref()
+        .map(|c| c.preferred_username.clone())
+        .unwrap_or_else(|| session.account_id.clone());
+    let display_name = claims
+        .as_ref()
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| username.clone());
+    let user_id_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        session.account_id.as_bytes(),
+    );
+    let exclude: Vec<serde_json::Value> = state
+        .webauthn_credentials(&session.account_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| serde_json::json!({ "type": "public-key", "id": c.credential_id }))
+        .collect();
+
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "challenge_id": ch.id,
+            "challenge": ch.challenge,
+            "rp": { "id": rp.id, "name": rp.name },
+            "user": { "id": user_id_b64, "name": username, "displayName": display_name },
+            "pubKeyCredParams": [
+                { "type": "public-key", "alg": crate::webauthn::COSE_ALG_ES256 },
+                { "type": "public-key", "alg": crate::webauthn::COSE_ALG_RS256 }
+            ],
+            "timeout": 60000,
+            "attestation": "none",
+            "authenticatorSelection": { "userVerification": "preferred" },
+            "excludeCredentials": exclude
+        }),
+    )
+}
+
+pub async fn post_webauthn_register_verify(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<WebAuthnRegisterVerifyReq>,
+) -> Response {
+    let session = match require_account_session(&state, &headers) {
+        Ok(s) => s,
+        Err(_) => {
+            return json_no_store(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "error": "sign in required" }),
+            )
+        }
+    };
+    let csrf = csrf_from_header_or_body(&headers, &req.csrf_token);
+    if !csrf_token_matches(&read_csrf_cookie(&headers), csrf) {
+        return json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "CSRF token invalid or expired" }),
+        );
+    }
+    let ch = match state.webauthn_take_challenge(&req.challenge_id) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "challenge expired or already used" }),
+            )
+        }
+        Err(_) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": STORE_FAILED }),
+            )
+        }
+    };
+    if ch.purpose != "register" || ch.account_id != session.account_id || ch.scope_id != session.id
+    {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "challenge scope mismatch" }),
+        );
+    }
+    let Ok(rp) = state.relying_party() else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "invalid issuer configuration" }),
+        );
+    };
+    let verified = match crate::webauthn::verify_registration(
+        &rp,
+        &ch.challenge,
+        &req.client_data_json,
+        &req.attestation_object,
+    ) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "security key registration verification failed" }),
+            )
+        }
+    };
+    let cred = match state.webauthn_register_credential(&session.account_id, &req.label, verified) {
+        Ok(c) => c,
+        Err(_) => {
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": "could not save security key (may already be registered)" }),
+            )
+        }
+    };
+    let ip = client_ip(&state, &headers, peer);
+    audit::emit(
+        AuditEvent::new(AuditEventKind::MfaEnrolled, AuditOutcome::Success)
+            .actor(&session.account_id)
+            .ip(&ip)
+            .method("webauthn")
+            .source("http"),
+    );
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "credential_id": cred.credential_id, "label": cred.label }),
+    )
+}
+
+pub async fn post_webauthn_delete(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Form(form): Form<WebAuthnDeleteForm>,
+) -> Response {
+    let session = match require_account_session(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !csrf_token_matches(&read_csrf_cookie(&headers), &form.csrf_token) {
+        return mfa_error(StatusCode::FORBIDDEN, "This form expired. Try again.");
+    }
+    if state
+        .webauthn_delete_credential(&session.account_id, &form.credential_id)
+        .unwrap_or(false)
+    {
+        let ip = client_ip(&state, &headers, peer);
+        audit::emit(
+            AuditEvent::new(AuditEventKind::MfaDisabled, AuditOutcome::Success)
+                .actor(&session.account_id)
+                .ip(&ip)
+                .method("webauthn")
+                .source("http"),
+        );
+    }
+    Redirect::to("/account/mfa").into_response()
+}
+
+pub async fn post_interaction_webauthn_options(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<WebAuthnOptionsReq>,
+) -> Response {
+    let Some(interaction) = state.get_interaction(&uid) else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": EXPIRED }),
+        );
+    };
+    let Some(account_id) = interaction.pending_account_id.as_deref() else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": EXPIRED }),
+        );
+    };
+    if !bound_to_this_browser(&headers, &interaction.binding) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": EXPIRED }),
+        );
+    }
+    let csrf = csrf_from_header_or_body(&headers, &req.csrf_token);
+    if !csrf_token_matches(&read_csrf_cookie(&headers), csrf) {
+        return json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "CSRF token invalid or expired" }),
+        );
+    }
+    let Ok(rp) = state.relying_party() else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "invalid issuer configuration" }),
+        );
+    };
+    let creds = state.webauthn_credentials(account_id).unwrap_or_default();
+    if creds.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "no security keys registered" }),
+        );
+    }
+    let Ok(ch) = state.webauthn_create_challenge(account_id, &uid, "auth") else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": STORE_FAILED }),
+        );
+    };
+    let allow: Vec<serde_json::Value> = creds
+        .into_iter()
+        .map(|c| serde_json::json!({ "type": "public-key", "id": c.credential_id }))
+        .collect();
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "challenge_id": ch.id,
+            "challenge": ch.challenge,
+            "rpId": rp.id,
+            "timeout": 60000,
+            "userVerification": "preferred",
+            "allowCredentials": allow
+        }),
+    )
+}
+
+pub async fn post_interaction_webauthn_verify(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<WebAuthnAuthVerifyReq>,
+) -> Response {
+    let interaction = match state.take_interaction(&uid) {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": EXPIRED }),
+            )
+        }
+        Err(_) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": STORE_FAILED }),
+            )
+        }
+    };
+    let put_back = |status: StatusCode, msg: &str| {
+        let _ = state.put_interaction(interaction.clone());
+        json_no_store(status, serde_json::json!({ "error": msg }))
+    };
+    let Some(account_id) = interaction.pending_account_id.clone() else {
+        return put_back(StatusCode::BAD_REQUEST, EXPIRED);
+    };
+    if !bound_to_this_browser(&headers, &interaction.binding) {
+        return put_back(StatusCode::BAD_REQUEST, EXPIRED);
+    }
+    let csrf = csrf_from_header_or_body(&headers, &req.csrf_token);
+    if !csrf_token_matches(&read_csrf_cookie(&headers), csrf) {
+        return put_back(StatusCode::FORBIDDEN, "CSRF token invalid or expired");
+    }
+
+    let ip = client_ip(&state, &headers, peer);
+    let keys = throttle_keys_for_account(&state, &ip, &account_id);
+    if let Err(retry_after) = state.throttle_begin(&keys) {
+        audit::emit(
+            AuditEvent::new(AuditEventKind::LoginThrottled, AuditOutcome::Denied)
+                .actor(&account_id)
+                .ip(&ip)
+                .client_id(&interaction.client_id)
+                .method("webauthn")
+                .reason("throttled")
+                .retry_after_secs(retry_after),
+        );
+        let mut res = put_back(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed sign-in attempts. Try again shortly.",
+        );
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+        return res;
+    }
+
+    let ch = match state.webauthn_take_challenge(&req.challenge_id) {
+        Ok(Some(c)) if c.purpose == "auth" && c.account_id == account_id && c.scope_id == uid => c,
+        _ => {
+            let _ = state.throttle_finish(&keys, false);
+            return put_back(
+                StatusCode::UNAUTHORIZED,
+                "Security key verification failed.",
+            );
+        }
+    };
+
+    let ok = state
+        .webauthn_verify_assertion(
+            &account_id,
+            &req.credential_id,
+            &ch.challenge,
+            &req.client_data_json,
+            &req.authenticator_data,
+            &req.signature,
+        )
+        .unwrap_or(false);
+    let locked_secs = state.throttle_finish(&keys, ok);
+
+    if !ok {
+        audit::emit(
+            AuditEvent::new(AuditEventKind::MfaChallenge, AuditOutcome::Failure)
+                .actor(&account_id)
+                .ip(&ip)
+                .client_id(&interaction.client_id)
+                .method("webauthn")
+                .reason("invalid_assertion"),
+        );
+        if let Some(secs) = locked_secs {
+            audit::emit(
+                AuditEvent::new(AuditEventKind::LoginLockout, AuditOutcome::Denied)
+                    .actor(&account_id)
+                    .ip(&ip)
+                    .client_id(&interaction.client_id)
+                    .method("webauthn")
+                    .reason("max_failures_exceeded")
+                    .retry_after_secs(secs),
+            );
+        }
+        return put_back(
+            StatusCode::UNAUTHORIZED,
+            "Security key verification failed.",
+        );
+    }
+
+    let amr = vec!["pwd".to_string(), "hwk".to_string(), "mfa".to_string()];
+    let acr = Some(ACR_MFA.to_string());
+    let previous = current_session(&state, &headers);
+    let Ok(session) =
+        state.replace_session_with_auth(previous.as_ref(), &account_id, amr.clone(), acr.clone())
+    else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": STORE_FAILED }),
+        );
+    };
+
+    audit::emit(
+        AuditEvent::new(AuditEventKind::MfaChallenge, AuditOutcome::Success)
+            .actor(&account_id)
+            .ip(&ip)
+            .client_id(&interaction.client_id)
+            .method("webauthn"),
+    );
+    audit::emit(
+        AuditEvent::new(AuditEventKind::LoginSuccess, AuditOutcome::Success)
+            .actor(&account_id)
+            .ip(&ip)
+            .client_id(&interaction.client_id)
+            .method("webauthn"),
+    );
+
+    let redirect_res = redirect_with_code(
+        &state,
+        &interaction,
+        &account_id,
+        &session.id,
+        &session.amr,
+        session.acr.as_deref(),
+    );
+    let redirect_url = redirect_res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("/")
+        .to_string();
+    let mut res = json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "redirect": redirect_url }),
+    );
+    append_cookie(
+        &mut res,
+        &session_cookie(&session.id, state.secure_cookies()),
+    );
+    res
+}
+
+pub async fn post_account_webauthn_options(
+    State(state): State<AppState>,
+    Query(query): Query<AccountMfaQuery>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<WebAuthnOptionsReq>,
+) -> Response {
+    let Some(pending) = state.get_account_mfa(&query.id) else {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": EXPIRED }),
+        );
+    };
+    if !tokens_match(&read_cookie(&headers, ACCOUNT_MFA_COOKIE), &pending.binding) {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": EXPIRED }),
+        );
+    }
+    let csrf = csrf_from_header_or_body(&headers, &req.csrf_token);
+    if !csrf_token_matches(&read_csrf_cookie(&headers), csrf) {
+        return json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "CSRF token invalid or expired" }),
+        );
+    }
+    let Ok(rp) = state.relying_party() else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": "invalid issuer configuration" }),
+        );
+    };
+    let creds = state
+        .webauthn_credentials(&pending.account_id)
+        .unwrap_or_default();
+    if creds.is_empty() {
+        return json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "no security keys registered" }),
+        );
+    }
+    let Ok(ch) = state.webauthn_create_challenge(&pending.account_id, &query.id, "auth") else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": STORE_FAILED }),
+        );
+    };
+    let allow: Vec<serde_json::Value> = creds
+        .into_iter()
+        .map(|c| serde_json::json!({ "type": "public-key", "id": c.credential_id }))
+        .collect();
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "challenge_id": ch.id,
+            "challenge": ch.challenge,
+            "rpId": rp.id,
+            "timeout": 60000,
+            "userVerification": "preferred",
+            "allowCredentials": allow
+        }),
+    )
+}
+
+pub async fn post_account_webauthn_verify(
+    State(state): State<AppState>,
+    Query(query): Query<AccountMfaQuery>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<WebAuthnAuthVerifyReq>,
+) -> Response {
+    let pending = match state.take_account_mfa(&query.id) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return json_no_store(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": EXPIRED }),
+            )
+        }
+        Err(_) => {
+            return json_no_store(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": STORE_FAILED }),
+            )
+        }
+    };
+    let put_back = |status: StatusCode, msg: &str| {
+        let _ = state.put_account_mfa(pending.clone());
+        json_no_store(status, serde_json::json!({ "error": msg }))
+    };
+    if !tokens_match(&read_cookie(&headers, ACCOUNT_MFA_COOKIE), &pending.binding) {
+        return put_back(StatusCode::BAD_REQUEST, EXPIRED);
+    }
+    let csrf = csrf_from_header_or_body(&headers, &req.csrf_token);
+    if !csrf_token_matches(&read_csrf_cookie(&headers), csrf) {
+        return put_back(StatusCode::FORBIDDEN, "CSRF token invalid or expired");
+    }
+    let ip = client_ip(&state, &headers, peer);
+    let keys = throttle_keys_for_account(&state, &ip, &pending.account_id);
+    if let Err(retry_after) = state.throttle_begin(&keys) {
+        let mut res = put_back(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed sign-in attempts. Try again shortly.",
+        );
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+        return res;
+    }
+    let ch = match state.webauthn_take_challenge(&req.challenge_id) {
+        Ok(Some(c))
+            if c.purpose == "auth"
+                && c.account_id == pending.account_id
+                && c.scope_id == query.id =>
+        {
+            c
+        }
+        _ => {
+            let _ = state.throttle_finish(&keys, false);
+            return put_back(
+                StatusCode::UNAUTHORIZED,
+                "Security key verification failed.",
+            );
+        }
+    };
+    let ok = state
+        .webauthn_verify_assertion(
+            &pending.account_id,
+            &req.credential_id,
+            &ch.challenge,
+            &req.client_data_json,
+            &req.authenticator_data,
+            &req.signature,
+        )
+        .unwrap_or(false);
+    let _ = state.throttle_finish(&keys, ok);
+    if !ok {
+        audit::emit(
+            AuditEvent::new(AuditEventKind::MfaChallenge, AuditOutcome::Failure)
+                .actor(&pending.account_id)
+                .ip(&ip)
+                .method("webauthn")
+                .reason("invalid_assertion"),
+        );
+        return put_back(
+            StatusCode::UNAUTHORIZED,
+            "Security key verification failed.",
+        );
+    }
+    let previous = current_session(&state, &headers);
+    let Ok(session) = state.replace_session_with_auth(
+        previous.as_ref(),
+        &pending.account_id,
+        vec!["pwd".to_string(), "hwk".to_string(), "mfa".to_string()],
+        Some(ACR_MFA.to_string()),
+    ) else {
+        return json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": STORE_FAILED }),
+        );
+    };
+    audit::emit(
+        AuditEvent::new(AuditEventKind::MfaChallenge, AuditOutcome::Success)
+            .actor(&pending.account_id)
+            .ip(&ip)
+            .method("webauthn"),
+    );
+    let mut res = json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "redirect": "/account/mfa" }),
+    );
+    append_cookie(
+        &mut res,
+        &session_cookie(&session.id, state.secure_cookies()),
+    );
+    append_cookie(
+        &mut res,
+        &account_mfa_binding_cookie("", state.secure_cookies(), 0),
+    );
+    res
 }

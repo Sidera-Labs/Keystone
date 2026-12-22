@@ -19,9 +19,11 @@ use super::logout::{end_session_confirm, end_session_get, end_session_post, end_
 use super::mfa_routes::{
     get_account_login, get_account_login_mfa, get_account_mfa, get_interaction_mfa,
     get_mfa_disable, get_mfa_js, get_recovery_regenerate, get_recovery_view, get_totp_setup,
-    post_account_login, post_account_login_mfa, post_account_logout, post_interaction_mfa,
-    post_interaction_mfa_cancel, post_mfa_disable, post_recovery_confirm, post_recovery_regenerate,
-    post_totp_start, post_totp_verify,
+    post_account_login, post_account_login_mfa, post_account_logout, post_account_webauthn_options,
+    post_account_webauthn_verify, post_interaction_mfa, post_interaction_mfa_cancel,
+    post_interaction_webauthn_options, post_interaction_webauthn_verify, post_mfa_disable,
+    post_recovery_confirm, post_recovery_regenerate, post_totp_start, post_totp_verify,
+    post_webauthn_delete, post_webauthn_register_options, post_webauthn_register_verify,
 };
 use super::pkce;
 use super::session::{append_cookie, clear_session_cookie, current_session_lookup};
@@ -51,6 +53,14 @@ pub fn oidc_router() -> Router<AppState> {
             "/interaction/{uid}/mfa/cancel",
             post(post_interaction_mfa_cancel),
         )
+        .route(
+            "/interaction/{uid}/mfa/webauthn/options",
+            post(post_interaction_webauthn_options),
+        )
+        .route(
+            "/interaction/{uid}/mfa/webauthn/verify",
+            post(post_interaction_webauthn_verify),
+        )
         .route("/assets/mfa.js", get(get_mfa_js))
         .route(
             "/account/login",
@@ -59,6 +69,14 @@ pub fn oidc_router() -> Router<AppState> {
         .route(
             "/account/login/mfa",
             get(get_account_login_mfa).post(post_account_login_mfa),
+        )
+        .route(
+            "/account/login/mfa/webauthn/options",
+            post(post_account_webauthn_options),
+        )
+        .route(
+            "/account/login/mfa/webauthn/verify",
+            post(post_account_webauthn_verify),
         )
         .route("/account/logout", post(post_account_logout))
         .route("/account/mfa", get(get_account_mfa))
@@ -75,6 +93,15 @@ pub fn oidc_router() -> Router<AppState> {
             "/account/mfa/disable",
             get(get_mfa_disable).post(post_mfa_disable),
         )
+        .route(
+            "/account/mfa/webauthn/register/options",
+            post(post_webauthn_register_options),
+        )
+        .route(
+            "/account/mfa/webauthn/register/verify",
+            post(post_webauthn_register_verify),
+        )
+        .route("/account/mfa/webauthn/delete", post(post_webauthn_delete))
         .route("/session/end", get(end_session_get).post(end_session_post))
         .route("/session/end/confirm", post(end_session_confirm))
         .route("/session/end/success", get(end_session_success))
