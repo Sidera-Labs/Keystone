@@ -28,6 +28,29 @@ const MINUTE_MS: u64 = 60_000;
 /// `Retry-After` when the throttle store is unavailable (fail closed).
 pub const STORE_RETRY_SECS: u64 = 60;
 
+/// Base delay for per-account exponential backoff across IPs once
+/// `max_failures` is reached (1s, 2s, 4s, … capped at `lockout_ms`).
+pub const BACKOFF_BASE_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyKind {
+    /// Hard lock after `max_failures` within `window_ms` for `lockout_ms`
+    /// (`ip:`, `ip_user:`, `setup:`).
+    HardLock,
+    /// Exponential backoff across IPs (`user:`): no cooldown below
+    /// `max_failures`, then `BACKOFF_BASE_MS * 2^(failures - max_failures)`
+    /// capped at `lockout_ms`.
+    Backoff,
+}
+
+fn key_kind(key: &str) -> KeyKind {
+    if key.starts_with("user:") {
+        KeyKind::Backoff
+    } else {
+        KeyKind::HardLock
+    }
+}
+
 pub struct Throttle {
     max_failures: u32,
     window_ms: u64,
@@ -91,7 +114,19 @@ impl Throttle {
             let failures = row
                 .filter(|r| now.saturating_sub(r.updated_at) <= self.window_ms)
                 .map_or(0, |r| r.failures);
-            failures + self.in_flight.get(k).copied().unwrap_or(0) >= self.max_failures
+            let in_flight = self.in_flight.get(k).copied().unwrap_or(0);
+            match key_kind(k) {
+                KeyKind::HardLock => failures + in_flight >= self.max_failures,
+                KeyKind::Backoff => {
+                    if failures >= self.max_failures {
+                        // Once in exponential backoff, admit at most one probe per
+                        // cooldown window so a concurrent spray cannot bypass it.
+                        in_flight >= 1
+                    } else {
+                        failures + in_flight >= self.max_failures
+                    }
+                }
+            }
         });
         if saturated {
             return Err(1);
@@ -151,12 +186,24 @@ impl Throttle {
                 // A quiet spell longer than the window forgives earlier misses.
                 if now.saturating_sub(entry.updated_at) > self.window_ms {
                     entry.failures = 0;
+                    entry.locked_until = None;
                 }
-                entry.failures += 1;
+                entry.failures = entry.failures.saturating_add(1);
                 entry.updated_at = now;
                 if entry.failures >= self.max_failures {
-                    entry.locked_until = Some(now + self.lockout_ms);
-                    entry.failures = 0;
+                    match key_kind(key) {
+                        KeyKind::HardLock => {
+                            entry.locked_until = Some(now + self.lockout_ms);
+                            entry.failures = 0;
+                        }
+                        KeyKind::Backoff => {
+                            let exp = (entry.failures - self.max_failures).min(20);
+                            let delay = BACKOFF_BASE_MS
+                                .saturating_mul(1u64 << exp)
+                                .min(self.lockout_ms);
+                            entry.locked_until = Some(now + delay);
+                        }
+                    }
                 }
                 if row.is_none() {
                     // Make room by evicting unlocked rows only. If only live
@@ -218,11 +265,16 @@ fn locked(rows: &[Option<ThrottleRow>], now: u64) -> Result<(), u64> {
 }
 
 /// Keys a login attempt is counted against. Usernames are attacker-supplied.
+/// - `ip:<ip>`: hard-locked after 5 failures across any usernames (15 min).
+/// - `ip_user:<ip>|<name>`: hard-locked after 5 failures for this (account, IP) (15 min).
+/// - `user:<name>`: per-account exponential backoff across IPs (1s, 2s, 4s, … up to 15 min)
+///   so failures from other IPs do not hard-lock an account for 15 minutes.
 pub fn login_keys(ip: &str, username: &str) -> Vec<String> {
     let ip = if ip.is_empty() { "unknown" } else { ip };
     let mut keys = vec![format!("ip:{ip}")];
     let name: String = username.chars().take(64).collect::<String>().to_lowercase();
     if !name.is_empty() {
+        keys.push(format!("ip_user:{ip}|{name}"));
         keys.push(format!("user:{name}"));
     }
     keys
@@ -257,16 +309,89 @@ mod tests {
     }
 
     #[test]
-    fn username_lock_applies_from_any_ip() {
+    fn distinct_ips_trigger_exponential_backoff_not_hard_lock() {
         let (mut t, db) = (Throttle::default(), db());
-        for i in 0..5 {
-            t.record_failure(&db, &login_keys(&format!("10.0.0.{i}"), "alice"), T0)
+        // 5 distinct IPs fail against admin -> 1s backoff (not a 15-min hard lock).
+        for i in 1..=5 {
+            t.record_failure(&db, &login_keys(&format!("10.0.0.{i}"), "admin"), T0)
                 .unwrap();
         }
+        assert_eq!(
+            t.check(&db, &login_keys("192.168.1.8", "ADMIN"), T0),
+            Err(1)
+        );
+        assert!(t.check(&db, &login_keys("192.168.1.8", "ann"), T0).is_ok());
+
+        // 6th distinct IP after 1s -> 2s backoff; 7th distinct IP after 2s -> 4s backoff.
+        let t6 = T0 + 1_000;
+        assert!(t.begin(&db, &login_keys("10.0.0.6", "admin"), t6).is_ok());
+        t.finish(&db, &login_keys("10.0.0.6", "admin"), t6, false);
+        assert_eq!(
+            t.check(&db, &login_keys("192.168.1.8", "admin"), t6),
+            Err(2)
+        );
+
+        let t7 = t6 + 2_000;
+        assert!(t.begin(&db, &login_keys("10.0.0.7", "admin"), t7).is_ok());
+        t.finish(&db, &login_keys("10.0.0.7", "admin"), t7, false);
+        assert_eq!(
+            t.check(&db, &login_keys("192.168.1.8", "admin"), t7),
+            Err(4)
+        );
+
+        // 8th IP waits at most the 4s backoff and signs in, resetting the per-account backoff.
+        let t8 = t7 + 4_000;
+        let eighth = login_keys("192.168.1.8", "admin");
+        assert!(t.begin(&db, &eighth, t8).is_ok());
+        // Only one concurrent probe allowed while in backoff.
+        assert_eq!(
+            t.begin(&db, &login_keys("192.168.1.9", "admin"), t8),
+            Err(1)
+        );
+        t.finish(&db, &eighth, t8, true);
         assert!(t
-            .check(&db, &login_keys("192.168.1.1", "ALICE"), T0)
-            .is_err());
-        assert!(t.check(&db, &login_keys("192.168.1.1", "ann"), T0).is_ok());
+            .check(&db, &login_keys("192.168.1.9", "admin"), t8)
+            .is_ok());
+    }
+
+    #[test]
+    fn per_account_backoff_caps_at_lockout_and_per_ip_hard_locks_across_users() {
+        let (mut t, db) = (Throttle::default(), db());
+        // Per-IP hard lock across 5 distinct usernames still triggers 15-min lockout.
+        for i in 0..5 {
+            t.record_failure(&db, &login_keys("10.1.1.1", &format!("user{i}")), T0)
+                .unwrap();
+        }
+        assert_eq!(
+            t.check(&db, &login_keys("10.1.1.1", "fresh"), T0),
+            Err(15 * 60)
+        );
+        // Same IP failing 5 times against alice hard-locks that IP, not a fresh IP.
+        for _ in 0..5 {
+            t.record_failure(&db, &login_keys("10.2.2.2", "alice"), T0)
+                .unwrap();
+        }
+        assert_eq!(
+            t.check(&db, &login_keys("10.2.2.2", "alice"), T0),
+            Err(15 * 60)
+        );
+        // Fresh IP only sees the 1s per-account backoff, then is allowed.
+        assert_eq!(t.check(&db, &login_keys("10.3.3.3", "alice"), T0), Err(1));
+        assert!(t
+            .check(&db, &login_keys("10.3.3.3", "alice"), T0 + 1_000)
+            .is_ok());
+
+        // Exponential backoff caps at lockout_ms (900s).
+        let mut now = T0;
+        for i in 1..=16 {
+            t.record_failure(&db, &login_keys(&format!("10.9.0.{i}"), "bob"), now)
+                .unwrap();
+            now += 1_000;
+        }
+        assert_eq!(
+            t.check(&db, &login_keys("10.9.9.9", "bob"), now - 1_000),
+            Err(15 * 60)
+        );
     }
 
     #[test]
@@ -371,7 +496,7 @@ mod tests {
     #[test]
     fn overflow_never_evicts_a_live_lock() {
         let (mut t, db) = (Throttle::new(5, 15 * MINUTE, 15 * MINUTE, 10), db());
-        let victim = vec!["user:victim".to_string()];
+        let victim = vec!["ip_user:10.0.0.1|victim".to_string()];
         for _ in 0..5 {
             t.record_failure(&db, &victim, T0).unwrap();
         }
@@ -398,14 +523,14 @@ mod tests {
         // Every failure locks: fill all 10 slots with live locks.
         let (mut t, db) = (Throttle::new(1, 15 * MINUTE, 15 * MINUTE, 10), db());
         for i in 0..10 {
-            t.record_failure(&db, &[format!("user:{i}")], T0 + i * 1000)
+            t.record_failure(&db, &[format!("ip_user:10.0.0.{i}|u{i}")], T0 + i * 1000)
                 .unwrap();
         }
         assert_eq!(db.throttle_len(), 10);
         let at = T0 + 10_000;
         // A new key is refused before the password check, with Retry-After
-        // until the earliest lock (user:0) ends.
-        let stranger = vec!["user:new".to_string()];
+        // until the earliest lock (ip_user:10.0.0.0|u0) ends.
+        let stranger = vec!["ip_user:10.0.0.99|new".to_string()];
         assert_eq!(t.begin(&db, &stranger, at), Err(15 * 60 - 10));
         assert!(t.in_flight.is_empty());
         // Even a failure recorded directly does not push past the ceiling or
@@ -417,7 +542,7 @@ mod tests {
         assert_eq!(db.throttle_len(), 10, "never past the hard cap");
         for i in 0..10u64 {
             assert_eq!(
-                t.check(&db, &[format!("user:{i}")], at),
+                t.check(&db, &[format!("ip_user:10.0.0.{i}|u{i}")], at),
                 Err(15 * 60 - 10 + i),
                 "every lock kept with its Retry-After"
             );
@@ -532,7 +657,8 @@ mod tests {
         let long = "A".repeat(100);
         let k = login_keys("", &long);
         assert_eq!(k[0], "ip:unknown");
-        assert_eq!(k[1], format!("user:{}", "a".repeat(64)));
+        assert_eq!(k[1], format!("ip_user:unknown|{}", "a".repeat(64)));
+        assert_eq!(k[2], format!("user:{}", "a".repeat(64)));
         assert_eq!(login_keys("1.2.3.4", "").len(), 1);
     }
 }
