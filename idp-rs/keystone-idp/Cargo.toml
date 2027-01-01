@@ -33,7 +33,7 @@ subtle = "2"
 # the hash is not hand-rolled.
 openssl = "0.10"
 # No-echo password prompt for `keystone-idp user add|passwd`.
-rpassword = "7"
+rpassword = "8"
 
 # Provider state on the data volume (JS adapter.js parity). Bundled SQLite:
 # no system library to match, like node:sqlite being built into Node.
